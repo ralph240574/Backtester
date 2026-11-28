@@ -7,13 +7,16 @@ day has three 30-minute option bars (9:30, 12:00, 15:30 New York) and 30-minute
 stock bars from 4:00 to 19:30, extended hours included, like the real feed.
 
 Cash dividends are SPY's real ones around 2024. Like Alpaca, the corporate-actions
-endpoint filters on the process date (the payable date), not the ex-date.
+endpoint filters on the process date (the payable date), not the ex-date. SPY has
+never split; pass `splits` to add some (a split's process date is its ex-date, as
+at Alpaca). Prices don't change at a split: the engine's guard only needs the record.
 """
 
 from __future__ import annotations
 
 import bisect
 import datetime as dt
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
@@ -44,8 +47,11 @@ class FakeAlpaca:
         strike_step: int = 2,
         fail_first: int = 0,
         fail_status: int = 429,
+        splits: Sequence[tuple[str, float, float]] = (),
     ) -> None:
         self.page_size = page_size
+        #: (ex_date, old_rate, new_rate): ("2024-03-11", 1, 2) is a 2-for-1 split.
+        self.splits = list(splits)
         self.fail_first = fail_first
         self.fail_status = fail_status
         self.calls: list[tuple[str, dict[str, str]]] = []
@@ -157,26 +163,31 @@ class FakeAlpaca:
     def _corporate_actions(self, p: dict[str, str]) -> httpx.Response:
         start, end = dt.date.fromisoformat(p["start"]), dt.date.fromisoformat(p["end"])
         symbols = p["symbols"].split(",")
-        items = []
-        if UNDERLYING in symbols and "cash_dividend" in p.get("types", "cash_dividend").split(","):
+        types = p.get("types", "cash_dividend,forward_split,reverse_split").split(",")
+        items: list[tuple[str, dict[str, Any]]] = []  # (response key, record), sorted by process date
+        if UNDERLYING in symbols and "cash_dividend" in types:
             for i, (ex_date, process_date, rate) in enumerate(DIVIDENDS):
-                if start <= dt.date.fromisoformat(process_date) <= end:
-                    items.append(
-                        {
-                            "id": f"div-{i}",
-                            "symbol": UNDERLYING,
-                            "cusip": "78462F103",
-                            "ex_date": ex_date,
-                            "record_date": ex_date,
-                            "payable_date": process_date,
-                            "process_date": process_date,
-                            "rate": rate,
-                            "special": False,
-                            "foreign": False,
-                        }
-                    )
-        page, token = self._page(items, p)
-        actions = {"cash_dividends": page} if page else {}
+                record = {
+                    "id": f"div-{i}", "symbol": UNDERLYING, "cusip": "78462F103", "ex_date": ex_date,
+                    "record_date": ex_date, "payable_date": process_date, "process_date": process_date,
+                    "rate": rate, "special": False, "foreign": False,
+                }
+                items.append(("cash_dividends", record))
+        if UNDERLYING in symbols:
+            for i, (ex_date, old_rate, new_rate) in enumerate(self.splits):
+                kind = "forward_split" if new_rate > old_rate else "reverse_split"
+                if kind in types:
+                    record = {
+                        "id": f"split-{i}", "symbol": UNDERLYING, "cusip": "78462F103", "ex_date": ex_date,
+                        "process_date": ex_date, "old_rate": old_rate, "new_rate": new_rate,
+                    }
+                    items.append((kind + "s", record))
+        items = [i for i in items if start <= dt.date.fromisoformat(i[1]["process_date"]) <= end]
+        items.sort(key=lambda i: i[1]["process_date"])
+        page, token = self._page(items, p)  # the limit counts every type together, as at Alpaca
+        actions: dict[str, list[dict[str, Any]]] = {}
+        for key, record in page:
+            actions.setdefault(key, []).append(record)
         return httpx.Response(200, json={"corporate_actions": actions, "next_page_token": token})
 
     # Helpers

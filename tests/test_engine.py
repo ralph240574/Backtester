@@ -19,13 +19,14 @@ import pytest
 from market_fixture import OFFICIAL_CLOSE_OFFSET, build_market_cache, official_close, option_price, stock_close
 
 from backtester.config import Config
-from backtester.data.cache import DividendCoverage
+from backtester.data.cache import ExDateCoverage
 from backtester.data.frames import dividends_to_frame
 from backtester.data.market import MarketData
 from backtester.dividends import Dividends
-from backtester.engine import Backtest, BacktestResult, Context, ExitRules, Strategy, buy, sell
+from backtester.engine import Backtest, BacktestResult, Context, ExitRules, SplitError, Strategy, buy, sell
 from backtester.pricing import SECONDS_PER_YEAR, BlackScholesMerton
 from backtester.sessions import NY, UTC, session_close
+from backtester.splits import Split, Splits
 
 FRI, MON = dt.date(2024, 3, 8), dt.date(2024, 3, 11)
 C500_FRI = "SPY240308C00500000"
@@ -94,10 +95,11 @@ def run(
     mutate=None,
     mutate_daily=None,
     dividends: Dividends | None = None,
+    splits: Splits | None = None,
 ) -> BacktestResult:
     cache = build_market_cache(config.data.cache_dir, config, mutate=mutate, mutate_daily=mutate_daily)
     market = MarketData(cache, config)
-    return Backtest(strategy, config, FRI, MON, market=market, dividends=dividends).run()
+    return Backtest(strategy, config, FRI, MON, market=market, dividends=dividends, splits=splits).run()
 
 
 def at(day: dt.date, hhmm: str) -> str:
@@ -414,7 +416,7 @@ def test_dividends_and_early_assignment(tmp_path):
 def run_with_cached_dividends(config: Config, strategy: Strategy, ex_dates: dict[str, float], covered_through: dt.date):
     cache = build_market_cache(config.data.cache_dir, config)
     records = [{"id": day, "symbol": "SPY", "ex_date": day, "rate": amount} for day, amount in ex_dates.items()]
-    cache.write_dividends("SPY", dividends_to_frame(records), DividendCoverage(dt.date(2024, 3, 1), covered_through))
+    cache.write_dividends("SPY", dividends_to_frame(records), ExDateCoverage(dt.date(2024, 3, 1), covered_through))
     return Backtest(strategy, config, FRI, MON, market=MarketData(cache, config)).run()
 
 
@@ -440,6 +442,64 @@ def test_holding_shares_outside_the_dividend_data_warns(tmp_path, caplog):
         result = run_with_cached_dividends(make_config(tmp_path), hold, {}, FRI)
     assert result.portfolio.dividends == 0
     assert "outside the dividend data (ex-dates 2024-03-01 to 2024-03-08)" in caplog.text
+
+
+# Splits
+
+# The fixture's prices don't split (Monday's bars run 500 + k like Friday's); the
+# guard only needs the split record.
+TWO_FOR_ONE_MON = Splits([Split("SPY", MON, 1, 2)], source="test")
+
+
+def test_holding_options_across_a_split_stops_the_backtest(tmp_path):
+    script = Script({at(FRI, "10:30"): lambda ctx: ctx.open([buy(C510_APR)], tag="April call")})
+    with pytest.raises(SplitError) as error:
+        run(make_config(tmp_path), script, splits=TWO_FOR_ONE_MON)
+    message = str(error.value)
+    assert "SPY split 2-for-1 with ex-date 2024-03-11" in message
+    assert "held 1 option position (April call) at the 2024-03-08 close" in message
+    assert "Close everything by the 2024-03-08 close, or start the backtest on or after 2024-03-11." in message
+
+
+def test_holding_shares_across_a_split_stops_the_backtest(tmp_path):
+    # A weekend ex-date counts toward Monday, like a dividend's.
+    saturday = Splits([Split("SPY", dt.date(2024, 3, 9), 1, 3)], source="test")
+    script = Script({at(FRI, "10:30"): lambda ctx: ctx.trade_stock(100)})
+    with pytest.raises(SplitError, match=r"split 3-for-1 with ex-date 2024-03-09, and the backtest held \+100 shares"):
+        run(make_config(tmp_path), script, splits=saturday)
+
+
+def test_a_split_with_nothing_held_rejects_overnight_orders_and_adjusts_buy_and_hold(tmp_path):
+    config = make_config(tmp_path, execution={"fill_price": "next_open", "overnight_fills": True})
+    script = Script({
+        at(FRI, "10:30"): lambda ctx: ctx.open([buy(C505)]),
+        at(FRI, "11:30"): lambda ctx: ctx.close(ctx.positions[0]),
+        at(FRI, "16:00"): lambda ctx: ctx.open([buy(C510_APR)]),  # would fill Monday, after the split
+    })
+    result = run(config, script, splits=TWO_FOR_ONE_MON)
+    overnight = script.results[at(FRI, "16:00")]
+    assert overnight.rejected and overnight.message == "SPY split 2-for-1 (ex-date 2024-03-11) before the order could fill"
+    assert result.portfolio.positions == {} and len(result.trades) == 1
+    split = result.events[result.events["kind"] == "split"]
+    assert list(split["time"]) == [utc(MON, "09:30")]
+    # Buy-and-hold bought 100,000 / 501 shares at Friday's first step and holds twice as many from Monday.
+    shares = 100_000 / 501
+    bench = result.equity.set_index("time")["benchmark"]
+    assert bench[utc(FRI, "16:00")] == pytest.approx(shares * stock_close(FRI, utc(FRI, "15:30")))
+    assert bench[utc(MON, "10:30")] == pytest.approx(2 * shares * stock_close(MON, utc(MON, "10:00")))
+
+
+def test_missing_split_data_warns_once(tmp_path, caplog):
+    config = make_config(tmp_path)
+    with caplog.at_level("WARNING"):
+        run(config, Script({}))
+    assert caplog.text.count("The SPY split data (none) doesn't cover 2024-03-08 to 2024-03-11") == 1
+
+    caplog.clear()
+    known = Splits(coverage={"SPY": (dt.date(2024, 3, 1), dt.date(2024, 3, 31))})
+    with caplog.at_level("WARNING"):
+        run(make_config(tmp_path / "known"), Script({}), splits=known)
+    assert "split data" not in caplog.text
 
 
 # Positions

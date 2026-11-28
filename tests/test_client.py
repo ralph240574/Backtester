@@ -39,14 +39,29 @@ def test_contracts_follow_pagination(make_client):
 def test_cash_dividends_follow_pages_and_filter_on_process_date(make_client):
     fake = FakeAlpaca(page_size=1)
     with make_client(target=fake) as client:
-        rows = client.cash_dividends("SPY", dt.date(2024, 3, 1), dt.date(2024, 8, 1))
+        actions = client.corporate_actions("SPY", ["cash_dividend"], dt.date(2024, 3, 1), dt.date(2024, 8, 1))
         # The 2024-03-15 ex-date is inside this window, but its process date (2024-04-30) isn't.
-        none = client.cash_dividends("SPY", dt.date(2024, 3, 14), dt.date(2024, 3, 16))
+        none = client.corporate_actions("SPY", ["cash_dividend"], dt.date(2024, 3, 14), dt.date(2024, 3, 16))
+    rows = actions["cash_dividends"]
     assert [(r["ex_date"], r["rate"]) for r in rows] == [("2024-03-15", 1.594937), ("2024-06-21", 1.759024)]
-    assert none == []
+    assert none == {}
     calls = fake.calls_to("/v1/corporate-actions")
     assert len(calls) == 3  # two one-item pages, then the empty window
     assert all(c["types"] == "cash_dividend" and c["symbols"] == "SPY" for c in calls)
+
+
+def test_corporate_actions_merge_types_across_pages(make_client):
+    # Two items a page: the dividend processed 2024-04-30 shares a page with the 2-for-1 split.
+    fake = FakeAlpaca(page_size=2, splits=[("2024-03-11", 1, 2), ("2024-05-20", 4, 1)])
+    types = ["cash_dividend", "forward_split", "reverse_split"]
+    with make_client(target=fake) as client:
+        actions = client.corporate_actions("SPY", types, dt.date(2024, 3, 1), dt.date(2024, 8, 1))
+        splits_only = client.corporate_actions("SPY", ["forward_split"], dt.date(2024, 3, 1), dt.date(2024, 8, 1))
+    assert [r["ex_date"] for r in actions["cash_dividends"]] == ["2024-03-15", "2024-06-21"]
+    assert [(r["old_rate"], r["new_rate"]) for r in actions["forward_splits"]] == [(1, 2)]
+    assert [(r["old_rate"], r["new_rate"]) for r in actions["reverse_splits"]] == [(4, 1)]
+    assert list(splits_only) == ["forward_splits"]
+    assert fake.calls_to("/v1/corporate-actions")[0]["types"] == "cash_dividend,forward_split,reverse_split"
 
 
 def test_option_bars_merge_pages_per_symbol(make_client):

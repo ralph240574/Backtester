@@ -34,8 +34,8 @@ This downloads a month at a time into `data/cache/SPY/`, then prints what's
 cached and an estimate of the time and disk space the full range
 (February 2024 to yesterday) would take. Months already cached with the same
 settings are skipped, so an interrupted download resumes where it stopped.
-`--force` downloads them again. The underlying's cash dividends for the whole
-range are fetched too, unless they're already cached.
+`--force` downloads them again. The underlying's cash dividends and stock
+splits for the whole range are fetched too, unless they're already cached.
 
 To see the cache without downloading anything:
 
@@ -55,11 +55,11 @@ For each month:
 4. **Pass 2:** 30-minute bars, only for contracts that traded on a day when their
    strike was inside the band around that day's underlying range.
 
-Cash dividends (ex-date and amount per share) come from Alpaca's corporate-actions
-endpoint, one request for the whole range.
+Cash dividends (ex-date and amount per share) and stock splits (ex-date and
+ratio) come from Alpaca's corporate-actions endpoint, one request for the whole range.
 
-Bars are stored as Parquet, one file per dataset per month; contracts and
-dividends have one file each. Timestamps are UTC
+Bars are stored as Parquet, one file per dataset per month; contracts,
+dividends and splits have one file each. Timestamps are UTC
 and mark the start of each bar (Alpaca's convention); `date` is the New York
 date. The raw cache keeps extended-hours bars; they're filtered out when the
 data is read.
@@ -223,7 +223,9 @@ Pickers return one contract as a row (`.symbol`, `.strike`, `.delta`, ...) or `N
 
 At the end of every step the engine:
 
-1. pays dividends on shares held overnight into an ex-date;
+1. at a session's first step, stops the backtest if anything is held across a
+   split (see [Splits](#splits)), then pays dividends on shares held overnight
+   into an ex-date;
 2. fills orders waiting from the previous step (`next_open` / `next_vwap`);
 3. marks every leg to market;
 4. checks each position's exit rules;
@@ -281,6 +283,21 @@ session). The dividends are the ones `download` cached from Alpaca. To use your
 own, set `backtest.dividends_csv` to a CSV with columns `underlying,ex_date,amount`;
 it replaces the cache. If a backtest holds shares on dates the dividend data
 doesn't cover, it logs a warning and pays nothing there.
+
+### Splits
+
+The backtester doesn't adjust positions for stock splits. Prices stay raw, as
+strikes need, so NVDA falls from $1,208.88 to $121.79 across its 10-for-1 split
+on 2024-06-10, and the exchange renames open contracts with the strike divided
+by the ratio, often reusing symbols that meant other contracts before the split.
+
+So a backtest that still holds options or shares at the close before a split's
+ex-date stops with an error that names what it held, and says to close
+everything by that close or start on or after the ex-date. Orders still waiting
+to fill across the split are rejected, and buy-and-hold's shares are multiplied
+by the ratio. A backtest that holds nothing across the split runs normally. The
+splits are the ones `download` cached; if they don't cover the backtest's dates,
+it logs a warning, since a split there would go unnoticed.
 
 ### Buying power
 
@@ -348,6 +365,7 @@ How the metrics are computed:
   in the returns but aren't trades.
 - Buy-and-hold puts the initial cash in the underlying at the first step's
   price, marks it like the strategy's shares and keeps its dividends as cash.
+  Its shares are multiplied by the ratio at a split.
 - P&L by entry time groups trades by the New York time of the step they opened at.
 
 ## Settings
@@ -398,6 +416,9 @@ The tests run against an in-memory fake of the Alpaca endpoints and never touch 
   them again.
 - IV and greeks use a flat dividend yield (`pricing.dividend_yields`, 1.2% for
   SPY), not the actual dividends.
+- Positions aren't adjusted for stock splits: a backtest that holds anything
+  across one stops with an error (see [Splits](#splits)). For NVDA, start on or
+  after 2024-06-10, or hold nothing past the 2024-06-07 close.
 - SPX-style AM-settled options (settled on the opening price) aren't supported.
 - A few contract-days (about 40 of 1.9 million for SPY) have a daily bar at Alpaca
   but no intraday bars, so they never appear in a chain.

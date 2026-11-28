@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 
 import pandas as pd
 import pytest
@@ -114,6 +115,39 @@ def test_dividend_coverage_grows_in_one_piece(make_client, config, cache, fake):
     assert list(cache.dividends("SPY")["ex_date"]) == [dt.date(2024, 3, 15), dt.date(2024, 6, 21)]
     # A range inside the coverage doesn't ask again.
     run(make_client, config, start=dt.date(2024, 4, 1), end=dt.date(2024, 4, 5))
+    assert len(fake.calls_to("/v1/corporate-actions")) == 2
+
+
+def test_download_fetches_splits_with_the_dividends(make_client, config, cache):
+    fake = FakeAlpaca(splits=[("2024-02-26", 1, 3), ("2024-03-11", 1, 10), ("2024-06-24", 4, 1)])
+    run(make_client, config, target=fake)
+    (call,) = fake.calls_to("/v1/corporate-actions")  # one request for both
+    assert call["types"] == "cash_dividend,forward_split,reverse_split"
+    splits = cache.splits("SPY")
+    # 2024-02-26 and 2024-06-24 came back too (inside the process-date window) but went ex outside the range.
+    assert splits[["kind", "ex_date", "old_rate", "new_rate"]].values.tolist() == [
+        ["forward", dt.date(2024, 3, 11), 1.0, 10.0]
+    ]
+    coverage = cache.split_coverage("SPY")
+    assert (coverage.covered_from, coverage.covered_through) == (MARCH_1, MARCH_15)
+    assert cache.dividend_coverage("SPY") == coverage
+    assert list(cache.dividends("SPY")["ex_date"]) == [dt.date(2024, 3, 15)]
+
+
+def test_a_cache_from_before_splits_fetches_them_once(make_client, config, cache, fake):
+    run(make_client, config)
+    # A cache downloaded before splits were: dividends covered, no split coverage.
+    manifest = cache.manifest_file("SPY")
+    payload = json.loads(manifest.read_text())
+    del payload["splits"]
+    manifest.write_text(json.dumps(payload))
+    cache.splits_file("SPY").unlink()
+
+    report = run(make_client, config)
+    assert [m.skipped for m in report.months] == [True]
+    assert len(fake.calls_to("/v1/corporate-actions")) == 2
+    assert cache.split_coverage("SPY").covers(MARCH_1, MARCH_15) and cache.splits("SPY").empty
+    run(make_client, config)
     assert len(fake.calls_to("/v1/corporate-actions")) == 2
 
 

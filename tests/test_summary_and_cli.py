@@ -33,6 +33,7 @@ def test_summary_counts_and_estimate(make_client, config, cache):
     text = format_summary(summary, estimate)
     assert "Estimate for the full range" in text and "option_bars_30Min" in text
     assert "Dividends: 1 cash dividend (1.5949 a share) with ex-dates from 2024-03-01 to 2024-03-15" in text
+    assert "Splits: none, with ex-dates from 2024-03-01 to 2024-03-15" in text
 
     covered = estimate_full_range(summary, start=dt.date(2024, 3, 1), end=dt.date(2024, 3, 15))
     text = format_summary(summary, covered)

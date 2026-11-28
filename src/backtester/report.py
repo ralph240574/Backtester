@@ -459,6 +459,9 @@ def _settings(result: BacktestResult, info: dict[str, Any]) -> str:
         div = data.get("dividends", {})
         if div:
             rows.append(("Dividends", div.get("description", "")))
+        splits = data.get("splits", {})
+        if splits:
+            rows.append(("Splits", splits.get("description", "")))
     rows.append(("Command", info.get("command", "")))
     body = "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(str(b))}</td></tr>" for a, b in rows)
     return (f"<table>{body}</table><p class=\"caption\">The run folder has the full config (config.yaml), a copy "

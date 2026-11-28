@@ -4,8 +4,8 @@ import datetime as dt
 
 import pandas as pd
 
-from backtester.data.cache import Cache, DividendCoverage, MonthEntry
-from backtester.data.frames import bars_to_frame, contracts_to_frame, dividends_to_frame
+from backtester.data.cache import Cache, ExDateCoverage, MonthEntry
+from backtester.data.frames import bars_to_frame, contracts_to_frame, dividends_to_frame, splits_to_frame
 
 
 def _bars(day: str, close: float) -> dict:
@@ -108,7 +108,7 @@ def test_dividends_round_trip_and_keep_their_coverage_when_months_are_saved(tmp_
             {"id": "c", "symbol": "SPY", "ex_date": None, "rate": 9.0},  # incomplete: no ex-date
         ]
     )
-    coverage = DividendCoverage(dt.date(2023, 12, 1), dt.date(2024, 3, 31), "2024-04-01T00:00:00+00:00")
+    coverage = ExDateCoverage(dt.date(2023, 12, 1), dt.date(2024, 3, 31), "2024-04-01T00:00:00+00:00")
     cache.write_dividends("SPY", frame, coverage)
     cache.save_manifest("SPY", {"2024-03": MonthEntry("fp", dt.date(2024, 3, 1), dt.date(2024, 3, 31), "")})
 
@@ -118,3 +118,25 @@ def test_dividends_round_trip_and_keep_their_coverage_when_months_are_saved(tmp_
     assert list(stored["ex_date"]) == [dt.date(2023, 12, 15), dt.date(2024, 3, 15)]
     assert list(stored["amount"]) == [1.91, 1.59] and list(stored["special"]) == [True, False]
     assert stored["payable_date"].isna().tolist() == [True, False]
+
+
+def test_splits_round_trip_with_their_own_coverage(tmp_path):
+    cache = Cache(tmp_path)
+    assert cache.split_coverage("NVDA") is None and cache.splits("NVDA").empty
+    frame = splits_to_frame(
+        [{"id": "f", "symbol": "NVDA", "ex_date": "2024-06-10", "old_rate": 1, "new_rate": 10},
+         {"id": "x", "symbol": "NVDA", "ex_date": None, "old_rate": 1, "new_rate": 2}],  # incomplete: no ex-date
+        [{"id": "r", "symbol": "NVDA", "ex_date": "2024-02-05", "old_rate": 50, "new_rate": 1}],
+    )
+    coverage = ExDateCoverage(dt.date(2024, 2, 1), dt.date(2024, 6, 30), "2024-07-01T00:00:00+00:00")
+    cache.write_dividends("NVDA", dividends_to_frame([]), ExDateCoverage(dt.date(2024, 1, 1), dt.date(2024, 6, 30)))
+    cache.write_splits("NVDA", frame, coverage)
+    cache.save_manifest("NVDA", {"2024-06": MonthEntry("fp", dt.date(2024, 6, 1), dt.date(2024, 6, 30), "")})
+
+    assert cache.split_coverage("NVDA") == coverage
+    assert cache.dividend_coverage("NVDA").covered_from == dt.date(2024, 1, 1)
+    stored = cache.splits("NVDA")
+    assert stored[["kind", "ex_date", "old_rate", "new_rate"]].values.tolist() == [
+        ["reverse", dt.date(2024, 2, 5), 50.0, 1.0],
+        ["forward", dt.date(2024, 6, 10), 1.0, 10.0],
+    ]

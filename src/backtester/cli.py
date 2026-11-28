@@ -17,7 +17,7 @@ from backtester.data.client import AlpacaClient, AlpacaError
 from backtester.data.download import Downloader
 from backtester.data.market import NOTES, DataNotCachedError, MarketData
 from backtester.data.summary import estimate_full_range, format_report, format_summary, summarize
-from backtester.engine import Backtest
+from backtester.engine import Backtest, SplitError
 from backtester.metrics import compute
 from backtester.results import save_run
 from backtester.run import format_run, format_trades, load_strategy_class, parse_params
@@ -139,7 +139,7 @@ def run(
         typer.echo(f"Running {instance.name} on {instance.underlying.upper()} from {start:%Y-%m-%d} to {end:%Y-%m-%d}...")
         started = time.monotonic()
         result = Backtest(instance, cfg, start.date(), end.date()).run()
-    except (ConfigError, DataNotCachedError) as exc:
+    except (ConfigError, DataNotCachedError, SplitError) as exc:
         _fail(exc)
     seconds = time.monotonic() - started
     metrics = compute(result)

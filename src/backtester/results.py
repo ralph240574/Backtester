@@ -32,6 +32,7 @@ import yaml
 from backtester.config import Config
 from backtester.data.cache import Cache
 from backtester.dividends import Dividends
+from backtester.splits import Splits
 from backtester.engine import BacktestResult, Strategy
 from backtester.metrics import Metrics, daily_returns, drawdowns, end_of_day
 from backtester.report import render_report
@@ -193,7 +194,22 @@ def data_summary(config: Config, underlying: str, first: dt.date, last: dt.date)
         summary["contracts"] = {"rows": pq.ParquetFile(contracts).metadata.num_rows,
                                 "modified": modified.isoformat(timespec="seconds")}
     summary["dividends"] = _dividend_summary(config, cache, underlying, first, last)
+    summary["splits"] = _split_summary(cache, underlying, first, last)
     return summary
+
+
+def _split_summary(cache: Cache, underlying: str, first: dt.date, last: dt.date) -> dict[str, Any]:
+    splits = Splits.from_cache(cache, underlying)
+    inside = splits.between(underlying, first, last)
+    coverage = splits.describe_coverage(underlying)
+    found = ", ".join(f"{s.describe()} on {s.ex_date}" for s in inside)
+    return {
+        "coverage": coverage,
+        "in_backtest": [{"ex_date": s.ex_date.isoformat(), "old_rate": s.old_rate, "new_rate": s.new_rate}
+                        for s in inside],
+        "description": (f"{found}, with nothing held across it" if found else "none in the backtest")
+                       + f" (from cache; {coverage})",
+    }
 
 
 def _dividend_summary(config: Config, cache: Cache, underlying: str, first: dt.date, last: dt.date) -> dict[str, Any]:

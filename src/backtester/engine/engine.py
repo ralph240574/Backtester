@@ -2,7 +2,10 @@
 
 At the end of each step, in this order:
 
-1. On a session's first step, pay dividends on shares held for ex-dates since
+1. On a session's first step, check for a split since the previous session: if
+   anything is held across it, stop with SplitError (positions aren't adjusted for
+   splits); otherwise reject orders still waiting to fill and put the buy-and-hold
+   shares on the new basis. Then pay dividends on shares held for ex-dates since
    the previous session (from the cache, or backtest.dividends_csv).
 2. Fill orders waiting for this step (fill_price next_open or next_vwap).
 3. Mark every option leg and share to market.
@@ -45,10 +48,16 @@ from backtester.engine.portfolio import GREEKS, HeldOption, Portfolio, Position
 from backtester.engine.strategy import Strategy
 from backtester.pricing import SECONDS_PER_YEAR
 from backtester.sessions import NY, Session, Step, session_close, trading_days
+from backtester.splits import Split, Splits
 
 log = logging.getLogger(__name__)
 
 DIVIDEND_HINT = "Run download over the backtest's dates to fetch them, or set backtest.dividends_csv."
+SPLIT_HINT = "Run download over the backtest's dates to fetch them."
+
+
+class SplitError(RuntimeError):
+    """The backtest held options or shares across a stock split, which it can't adjust for."""
 
 
 @dataclass
@@ -103,6 +112,7 @@ class Backtest:
         market: MarketData | None = None,
         slippage: SlippageModel | None = None,
         dividends: Dividends | None = None,
+        splits: Splits | None = None,
     ) -> None:
         self.strategy = strategy
         self.config = config
@@ -114,6 +124,7 @@ class Backtest:
         self.field = FILL_FIELDS[config.execution.fill_price]
         self.slippage = slippage or ConfigSlippage(config.execution.slippage)
         self.dividends = dividends if dividends is not None else self._load_dividends()
+        self.splits = splits if splits is not None else Splits.from_cache(self.market.cache, self.underlying)
         self.portfolio = Portfolio(config.backtest.initial_cash)
         self.orders: list[Order] = []
         self.pending: list[Order] = []
@@ -143,6 +154,13 @@ class Backtest:
         covered = self.dividends.covers(self.underlying, sessions[0].day) and self.dividends.covers(
             self.underlying, sessions[-1].day
         )
+        if not self.splits.covers(self.underlying, sessions[0].day, sessions[-1].day):
+            log.warning(
+                "The %s split data (%s) doesn't cover %s to %s, so a split inside the backtest would go unnoticed "
+                "and anything held across it would be marked and settled wrongly. %s",
+                self.underlying, self.splits.describe_coverage(self.underlying), sessions[0].day, sessions[-1].day,
+                SPLIT_HINT,
+            )
         if self.config.settlement.early_assignment and not covered:
             log.warning(
                 "settlement.early_assignment is on, but the %s dividend data (%s) doesn't cover the backtest, "
@@ -171,6 +189,8 @@ class Backtest:
         previous, self._last_session = self._last_session, sess.day
         if previous is None:
             return
+        for split in self.splits.between(self.underlying, previous, sess.day):
+            self._cross_split(split, previous, sess)
         # Shares held overnight get every dividend that went ex since the last
         # session, including on a day the market was closed.
         amount = self.dividends.between(self.underlying, previous, sess.day)
@@ -189,6 +209,38 @@ class Backtest:
                 "Holding %s shares on %s, outside the dividend data (%s), so dividends aren't counted there. %s",
                 self.underlying, sess.day, self.dividends.describe_coverage(self.underlying), DIVIDEND_HINT,
             )
+
+    def _cross_split(self, split: Split, previous: dt.date, sess: Session) -> None:
+        """Stop if anything is held across `split`. Otherwise reject orders still
+        waiting to fill and put the buy-and-hold shares on the new basis."""
+        positions = [p for p in self.portfolio.positions.values() if p.is_open]
+        shares = self.portfolio.shares(self.underlying)
+        if positions or shares:
+            held = []
+            if positions:
+                tags = ", ".join(p.tag or f"position {p.id}" for p in positions)
+                held.append(f"{len(positions)} option position{'' if len(positions) == 1 else 's'} ({tags})")
+            if shares:
+                held.append(f"{shares:+,d} shares")
+            raise SplitError(
+                f"{self.underlying} split {split.describe()} with ex-date {split.ex_date}, and the backtest held "
+                f"{' and '.join(held)} at the {previous} close. The backtester doesn't adjust positions for "
+                f"splits: prices stay raw and open contracts get renamed (strike / {split.ratio:g}), often to "
+                f"symbols that meant other contracts before. Close everything by the {previous} close, or start "
+                f"the backtest on or after {sess.day}."
+            )
+        reason = f"{self.underlying} split {split.describe()} (ex-date {split.ex_date}) before the order could fill"
+        for order in self.pending:
+            self._reject(order, reason)
+        self.pending = []
+        if math.isfinite(self._benchmark_shares):
+            self._benchmark_shares *= split.ratio
+        if math.isfinite(self._last_spot):
+            self._last_spot /= split.ratio
+        when = self.market.steps(sess.day)[0].start
+        detail = f"{split.describe()} split, ex-date {split.ex_date}; nothing was held, buy-and-hold shares adjusted"
+        self._event("split", when, detail=detail)
+        log.info("%s %s: %s", _ny(when), self.underlying, detail)
 
     def _run_step(self, step: Step) -> None:
         data = self._load(step)

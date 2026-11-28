@@ -14,8 +14,8 @@ For each month:
 A month is recorded in the manifest only after all its files are written, so
 an interrupted download resumes at the month it stopped in.
 
-Before the months, cash dividends for the whole range are fetched (one request)
-unless the cache already covers it.
+Before the months, cash dividends and stock splits for the whole range are
+fetched (one request) unless the cache already covers both.
 """
 
 from __future__ import annotations
@@ -34,9 +34,16 @@ from typing import TypeVar
 import pandas as pd
 
 from backtester.config import Config
-from backtester.data.cache import CACHE_SCHEMA_VERSION, Cache, DividendCoverage, MonthEntry
+from backtester.data.cache import CACHE_SCHEMA_VERSION, Cache, ExDateCoverage, MonthEntry
 from backtester.data.client import MAX_OPTION_SYMBOLS, AlpacaClient
-from backtester.data.frames import BAR_SCHEMA, bars_to_frame, contracts_to_frame, dividends_to_frame, empty_frame
+from backtester.data.frames import (
+    BAR_SCHEMA,
+    bars_to_frame,
+    contracts_to_frame,
+    dividends_to_frame,
+    empty_frame,
+    splits_to_frame,
+)
 from backtester.sessions import day_end_iso, day_start_iso, trading_days
 
 log = logging.getLogger(__name__)
@@ -45,10 +52,12 @@ DAILY = "1Day"
 INTRADAY = "30Min"
 
 # Alpaca filters corporate actions on the process date, which for a cash dividend
-# is the payable date: about six weeks after the ex-date for SPY. Ask for process
-# dates from a little before the range to well after it, then keep the ex-dates inside.
-DIVIDEND_PROCESS_LEAD = dt.timedelta(days=31)
-DIVIDEND_PROCESS_LAG = dt.timedelta(days=120)
+# is the payable date: about six weeks after the ex-date for SPY (for a split it's
+# the ex-date). Ask for process dates from a little before the range to well after
+# it, then keep the ex-dates inside.
+ACTION_PROCESS_LEAD = dt.timedelta(days=31)
+ACTION_PROCESS_LAG = dt.timedelta(days=120)
+ACTION_TYPES = ("cash_dividend", "forward_split", "reverse_split")
 
 T = TypeVar("T")
 
@@ -167,7 +176,7 @@ class Downloader:
         """Download start..end month by month, skipping months already cached
         with the same settings. `force` downloads them again anyway."""
         underlying = underlying.upper()
-        self._dividends(underlying, start, end, force=force)
+        self._corporate_actions(underlying, start, end, force=force)
         current = fingerprint(self.config)
         manifest = self.cache.load_manifest(underlying)
         results: list[MonthResult] = []
@@ -193,24 +202,38 @@ class Downloader:
             results.append(MonthResult(fetch, skipped=False, stats=stats))
         return DownloadReport(underlying, results)
 
-    def _dividends(self, underlying: str, start: dt.date, end: dt.date, *, force: bool) -> None:
-        """Fetch cash dividends with ex-dates in start..end, widened to keep the
-        cached coverage one unbroken range. Skipped when the cache already covers it."""
-        coverage = self.cache.dividend_coverage(underlying)
-        if coverage is not None and not force and coverage.covers(start, end):
-            log.info("%s: dividends already cached for %s to %s", underlying, coverage.covered_from, coverage.covered_through)
+    def _corporate_actions(self, underlying: str, start: dt.date, end: dt.date, *, force: bool) -> None:
+        """Fetch cash dividends and splits with ex-dates in start..end, in one request,
+        widened to keep each cached coverage one unbroken range. Skipped when the
+        cache already covers both."""
+        coverages = [self.cache.dividend_coverage(underlying), self.cache.split_coverage(underlying)]
+        if not force and all(c is not None and c.covers(start, end) for c in coverages):
+            log.info("%s: dividends and splits already cached for %s to %s", underlying, start, end)
             return
-        if coverage is not None:
-            start, end = min(start, coverage.covered_from), max(end, coverage.covered_through)
-        records = self.client.cash_dividends(underlying, start - DIVIDEND_PROCESS_LEAD, end + DIVIDEND_PROCESS_LAG)
-        frame = dividends_to_frame(records)
-        keep = (frame["symbol"] == underlying) & (frame["ex_date"] >= start) & (frame["ex_date"] <= end)
-        frame = frame[keep].reset_index(drop=True)
+        for coverage in coverages:
+            if coverage is not None:
+                start, end = min(start, coverage.covered_from), max(end, coverage.covered_through)
+        actions = self.client.corporate_actions(
+            underlying, ACTION_TYPES, start - ACTION_PROCESS_LEAD, end + ACTION_PROCESS_LAG
+        )
         fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        self.cache.write_dividends(underlying, frame, DividendCoverage(start, end, fetched_at))
+        coverage = ExDateCoverage(start, end, fetched_at)
+
+        def inside(frame: pd.DataFrame) -> pd.DataFrame:
+            keep = (frame["symbol"] == underlying) & (frame["ex_date"] >= start) & (frame["ex_date"] <= end)
+            return frame[keep].reset_index(drop=True)
+
+        dividends = inside(dividends_to_frame(actions.get("cash_dividends", [])))
+        splits = inside(splits_to_frame(actions.get("forward_splits", []), actions.get("reverse_splits", [])))
+        self.cache.write_dividends(underlying, dividends, coverage)
+        self.cache.write_splits(underlying, splits, coverage)
+        described = ", ".join(
+            f"{row.new_rate:g}-for-{row.old_rate:g} on {row.ex_date}" for row in splits.itertuples()
+        )
         log.info(
-            "%s: %d cash dividends with ex-dates from %s to %s (%.4f a share in all)",
-            underlying, len(frame), start, end, frame["amount"].sum(),
+            "%s: %d cash dividends with ex-dates from %s to %s (%.4f a share in all); %s",
+            underlying, len(dividends), start, end, dividends["amount"].sum(),
+            f"splits: {described}" if described else "no splits",
         )
 
     def _download_month(self, underlying: str, span: MonthSpan) -> dict[str, float]:

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from backtester.config import EARLIEST_OPTIONS_DATE, latest_complete_day
-from backtester.data.cache import DATASETS, Cache, DividendCoverage, MonthEntry
+from backtester.data.cache import DATASETS, Cache, ExDateCoverage, MonthEntry
 from backtester.data.download import DownloadReport
 from backtester.sessions import trading_days
 
@@ -32,7 +32,10 @@ class CacheSummary:
     months: dict[str, MonthEntry]
     dividends: int = 0
     dividend_total: float = 0.0
-    dividend_coverage: DividendCoverage | None = None
+    dividend_coverage: ExDateCoverage | None = None
+    #: "10-for-1 on 2024-06-10" for each cached split.
+    splits: list[str] = field(default_factory=list)
+    split_coverage: ExDateCoverage | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -66,6 +69,7 @@ def summarize(cache: Cache, underlying: str) -> CacheSummary:
         )
     contracts = cache.contracts(underlying)
     dividends = cache.dividends(underlying)
+    splits = cache.splits(underlying)
     return CacheSummary(
         underlying=underlying,
         folder=cache.underlying_dir(underlying),
@@ -76,6 +80,8 @@ def summarize(cache: Cache, underlying: str) -> CacheSummary:
         dividends=len(dividends),
         dividend_total=float(dividends["amount"].sum()),
         dividend_coverage=cache.dividend_coverage(underlying),
+        splits=[f"{r.new_rate:g}-for-{r.old_rate:g} on {r.ex_date}" for r in splits.itertuples()],
+        split_coverage=cache.split_coverage(underlying),
     )
 
 
@@ -143,6 +149,12 @@ def format_summary(summary: CacheSummary, estimate: Estimate | None) -> str:
             f"({summary.dividend_total:.4f} a share) "
             f"with ex-dates from {coverage.covered_from} to {coverage.covered_through}"
         )
+    coverage = summary.split_coverage
+    if coverage is None:
+        lines.append("  Splits: not downloaded")
+    else:
+        found = ", ".join(summary.splits) if summary.splits else "none"
+        lines.append(f"  Splits: {found}, with ex-dates from {coverage.covered_from} to {coverage.covered_through}")
 
     if summary.months:
         lines.append("")

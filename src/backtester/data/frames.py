@@ -59,6 +59,19 @@ DIVIDEND_SCHEMA = pa.schema(
     ]
 )
 
+#: Stock splits by ex-date. A 10-for-1 forward split has old_rate 1 and new_rate 10,
+#: a 1-for-50 reverse split old_rate 50 and new_rate 1. `kind` is "forward" or "reverse".
+SPLIT_SCHEMA = pa.schema(
+    [
+        pa.field("id", pa.string()),
+        pa.field("symbol", pa.string()),
+        pa.field("kind", pa.string()),
+        pa.field("ex_date", pa.date32()),
+        pa.field("old_rate", pa.float64()),
+        pa.field("new_rate", pa.float64()),
+    ]
+)
+
 _BAR_KEYS = {
     "t": "timestamp",
     "o": "open",
@@ -145,6 +158,27 @@ def dividends_to_frame(records: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
     if not rows:
         return empty_frame(DIVIDEND_SCHEMA)
     df = pd.DataFrame(rows, columns=DIVIDEND_SCHEMA.names).drop_duplicates("id", keep="last")
+    return df.sort_values(["ex_date", "symbol"], kind="stable").reset_index(drop=True)
+
+
+def splits_to_frame(forward: Iterable[Mapping[str, Any]], reverse: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
+    """Turn Alpaca forward_splits and reverse_splits records into a DataFrame matching SPLIT_SCHEMA."""
+    rows = [
+        {
+            "id": record["id"],
+            "symbol": record["symbol"],
+            "kind": kind,
+            "ex_date": _date(record.get("ex_date")),
+            "old_rate": float(record["old_rate"]),
+            "new_rate": float(record["new_rate"]),
+        }
+        for kind, records in (("forward", forward), ("reverse", reverse))
+        for record in records
+        if record.get("ex_date")
+    ]
+    if not rows:
+        return empty_frame(SPLIT_SCHEMA)
+    df = pd.DataFrame(rows, columns=SPLIT_SCHEMA.names).drop_duplicates("id", keep="last")
     return df.sort_values(["ex_date", "symbol"], kind="stable").reset_index(drop=True)
 
 

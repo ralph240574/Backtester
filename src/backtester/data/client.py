@@ -91,7 +91,7 @@ def _header_int(headers: Mapping[str, str], name: str) -> int | None:
 
 
 class AlpacaClient:
-    """Read-only access to option contracts, option bars, stock bars and cash dividends."""
+    """Read-only access to option contracts, option bars, stock bars and corporate actions."""
 
     def __init__(
         self,
@@ -192,21 +192,27 @@ class AlpacaClient:
         }
         return self._collect_bars(f"{self._data_url}/v2/stocks/bars", params).get(symbol, [])
 
-    def cash_dividends(self, symbol: str, start: dt.date, end: dt.date) -> list[dict[str, Any]]:
-        """GET /v1/corporate-actions, cash dividends only. Alpaca filters on the
-        process date (usually the payable date, weeks after the ex-date), not the ex-date."""
+    def corporate_actions(
+        self, symbol: str, types: Sequence[str], start: dt.date, end: dt.date
+    ) -> dict[str, list[dict[str, Any]]]:
+        """GET /v1/corporate-actions for `types` (e.g. "cash_dividend", "forward_split"),
+        merged across pages and keyed like Alpaca's response ("cash_dividends",
+        "forward_splits"...). Alpaca filters on the process date, not the ex-date: for a
+        cash dividend that's usually the payable date, weeks after the ex-date; for a
+        split it's the ex-date."""
         params = {
             "symbols": symbol,
-            "types": "cash_dividend",
+            "types": ",".join(types),
             "start": start.isoformat(),
             "end": end.isoformat(),
             "limit": MAX_CORPORATE_ACTIONS,
             "sort": "asc",
         }
-        dividends: list[dict[str, Any]] = []
+        actions: dict[str, list[dict[str, Any]]] = {}
         for page in self._paginate(f"{self._data_url}/v1/corporate-actions", params):
-            dividends.extend((page.get("corporate_actions") or {}).get("cash_dividends") or [])
-        return dividends
+            for kind, records in (page.get("corporate_actions") or {}).items():
+                actions.setdefault(kind, []).extend(records or [])
+        return actions
 
     # Plumbing
 

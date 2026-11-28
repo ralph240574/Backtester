@@ -5,8 +5,9 @@ Layout, one folder per underlying:
     <cache_dir>/SPY/
         contracts.parquet              every contract seen, active and expired
         dividends.parquet              cash dividends by ex-date
+        splits.parquet                 forward and reverse stock splits by ex-date
         manifest.json                  which months are complete, and with which settings,
-                                       and which ex-dates the dividends cover
+                                       and which ex-dates the dividends and splits cover
         stock_bars_1Day/2024-03.parquet
         stock_bars_30Min/2024-03.parquet
         option_bars_1Day/2024-03.parquet
@@ -30,7 +31,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from backtester.data.frames import BAR_SCHEMA, CONTRACT_SCHEMA, DIVIDEND_SCHEMA, empty_frame
+from backtester.data.frames import BAR_SCHEMA, CONTRACT_SCHEMA, DIVIDEND_SCHEMA, SPLIT_SCHEMA, empty_frame
 
 CACHE_SCHEMA_VERSION = 1
 
@@ -77,8 +78,8 @@ class MonthEntry:
 
 
 @dataclass(frozen=True)
-class DividendCoverage:
-    """The ex-dates the cached dividends are complete for, and when they were fetched."""
+class ExDateCoverage:
+    """The ex-dates cached dividends or splits are complete for, and when they were fetched."""
 
     covered_from: dt.date
     covered_through: dt.date
@@ -95,7 +96,7 @@ class DividendCoverage:
         }
 
     @classmethod
-    def from_json(cls, data: dict[str, Any]) -> DividendCoverage:
+    def from_json(cls, data: dict[str, Any]) -> ExDateCoverage:
         return cls(
             covered_from=dt.date.fromisoformat(data["covered_from"]),
             covered_through=dt.date.fromisoformat(data["covered_through"]),
@@ -185,16 +186,39 @@ class Cache:
             return empty_frame(DIVIDEND_SCHEMA)
         return pq.read_table(path).to_pandas()
 
-    def dividend_coverage(self, underlying: str) -> DividendCoverage | None:
+    def dividend_coverage(self, underlying: str) -> ExDateCoverage | None:
         section = self._manifest_payload(underlying).get("dividends")
-        return DividendCoverage.from_json(section) if section else None
+        return ExDateCoverage.from_json(section) if section else None
 
-    def write_dividends(self, underlying: str, frame: pd.DataFrame, coverage: DividendCoverage) -> None:
+    def write_dividends(self, underlying: str, frame: pd.DataFrame, coverage: ExDateCoverage) -> None:
         """Replace the cached dividends with `frame`, complete for the ex-dates in `coverage`."""
         table = pa.Table.from_pandas(frame, schema=DIVIDEND_SCHEMA, preserve_index=False)
         _write_table_atomic(table, self.dividends_file(underlying))
         payload = self._manifest_payload(underlying)
         payload["dividends"] = coverage.to_json()
+        self._write_manifest_payload(underlying, payload)
+
+    # Splits
+
+    def splits_file(self, underlying: str) -> Path:
+        return self.underlying_dir(underlying) / "splits.parquet"
+
+    def splits(self, underlying: str) -> pd.DataFrame:
+        path = self.splits_file(underlying)
+        if not path.exists():
+            return empty_frame(SPLIT_SCHEMA)
+        return pq.read_table(path).to_pandas()
+
+    def split_coverage(self, underlying: str) -> ExDateCoverage | None:
+        section = self._manifest_payload(underlying).get("splits")
+        return ExDateCoverage.from_json(section) if section else None
+
+    def write_splits(self, underlying: str, frame: pd.DataFrame, coverage: ExDateCoverage) -> None:
+        """Replace the cached splits with `frame`, complete for the ex-dates in `coverage`."""
+        table = pa.Table.from_pandas(frame, schema=SPLIT_SCHEMA, preserve_index=False)
+        _write_table_atomic(table, self.splits_file(underlying))
+        payload = self._manifest_payload(underlying)
+        payload["splits"] = coverage.to_json()
         self._write_manifest_payload(underlying, payload)
 
     # Manifest
