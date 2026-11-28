@@ -1,0 +1,40 @@
+[project]
+name = "backtester"
+version = "0.1.0"
+description = "Options backtesting framework on Alpaca intraday data"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "exchange-calendars>=4.5",
+    "httpx>=0.27",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "plotly>=5.20",
+    "pyarrow>=15",
+    "pydantic>=2.6",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+    "scipy>=1.12",
+    "typer>=0.12",
+]
+
+[project.scripts]
+backtester = "backtester.cli:app"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/backtester"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    # Raised inside exchange_calendars on pandas 3.1; not our code.
+    "ignore:Series.values returning an ndarray that drops timezone",
+]

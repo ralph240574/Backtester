@@ -1,0 +1,117 @@
+# Backtester configuration. Every setting has a built-in default;
+# this file makes them visible so you can change them.
+
+alpaca:
+  # Paper-account keys work with paper-api. Live-account keys need https://api.alpaca.markets.
+  trading_base_url: https://paper-api.alpaca.markets
+  data_base_url: https://data.alpaca.markets
+  # Feed for the underlying's stock bars. "sip" covers all US exchanges and is
+  # free for data older than 15 minutes. "iex" is a single exchange.
+  stock_feed: sip
+  # Alpaca's free plan allows 200 requests a minute; stay a little under it.
+  requests_per_minute: 190
+  max_retries: 5
+  timeout_seconds: 30
+
+data:
+  cache_dir: data/cache
+
+universe:
+  # Days to expiration to download (calendar days). 0 includes same-day expiries.
+  dte_min: 0
+  dte_max: 90
+  # Keep strikes within this fraction of the underlying's daily low/high.
+  strike_band: 0.15
+  # Expired contracts are required to avoid survivorship bias.
+  include_expired: true
+  # Skip adjusted contracts (non-100-share deliverables after corporate actions).
+  standard_only: true
+
+session:
+  # Decision step: "1Hour" (9:30, 10:30, ... 15:30-16:00) or "30Min".
+  # Steps start at the open; the last one is cut short at the close (13:00 on early closes).
+  step: 1Hour
+
+pricing:
+  # Black-Scholes-Merton. SPY options are American, so IV and greeks are an approximation.
+  model: bsm
+  # Annual risk-free rate (decimal). A CSV with columns date,rate (decimal,
+  # e.g. 3-month T-bill) overrides it; each day uses the latest rate on or before it.
+  risk_free_rate: 0.04
+  rates_csv: null
+  # Continuous dividend yield per underlying (decimal).
+  dividend_yields:
+    SPY: 0.012
+  default_dividend_yield: 0.0
+  # Greeks and IV are NaN this close to expiry instead of exploding.
+  min_time_to_expiry_minutes: 15
+  # IV and greeks are NaN when a contract's last 30-minute bar with trades
+  # ended more than this long before the chain's time.
+  max_trade_age_minutes: 30
+  # Search range for implied volatility. Prices that need more or less have no IV.
+  iv_min: 0.001
+  iv_max: 5.0
+
+backtest:
+  initial_cash: 100000
+  # Shares held overnight into an ex-date receive the dividend. Dividends come
+  # from the cache (download fetches them from Alpaca). To use your own, set a
+  # CSV with columns underlying,ex_date,amount (per share); it replaces the cache.
+  dividends_csv: null
+
+execution:
+  # Fill price for an order decided at the end of a step:
+  #   close      the decision step's bar close (default)
+  #   next_open  the next step's bar open
+  #   next_vwap  the next step's bar VWAP
+  fill_price: close
+  # Let next_open / next_vwap orders from a session's last step fill in the next session.
+  overnight_fills: false
+  # A contract with no bar in the fill step: "reject" the order (logged), or
+  # "model" to fill at the BSM price from its last known IV with extra slippage.
+  missing_bar: reject
+  # Liquidity guard on each leg's fill bar.
+  min_volume: 1
+  min_trade_count: 1
+  # Cap order size at this fraction of each leg's bar volume (null: no cap).
+  max_volume_fraction: null
+  slippage:
+    # Per share, always against the trade. "fixed" is in quoted price units
+    # (0.03 = $3 a contract), "percent" is a fraction of the price, and
+    # "max"/"min" take the larger/smaller of the two.
+    model: max
+    fixed: 0.03
+    percent: 0.01
+    stock_fixed: 0.01
+    # Model-priced fills pay this multiple of the slippage.
+    model_price_multiplier: 2.0
+  # Per contract. Alpaca charges no option commission; the fees approximate
+  # the regulatory (ORF, FINRA TAF) and OCC clearing fees.
+  option_commission: 0.0
+  option_fees: 0.05
+  # Per share.
+  stock_commission: 0.0
+
+margin:
+  # Simplified cash-account rules: defined-risk positions reserve their max loss
+  # at expiry, short puts reserve strike x 100, short calls need shares or long calls.
+  # true allows uncovered short calls, reserving the CBOE naked requirement
+  # (naked_pct of the underlying minus the out-of-the-money amount, at least
+  # naked_min_pct, plus the option's value).
+  naked_options: false
+  naked_pct: 0.20
+  naked_min_pct: 0.10
+
+settlement:
+  # Options on these underlyings settle in cash; others settle in shares.
+  cash_settled: [SPX, XSP, NDX, RUT, VIX]
+  # Assign short in-the-money calls at the close before an ex-dividend date
+  # when their time value is below the dividend (needs dividend data).
+  early_assignment: false
+
+report:
+  # Each run writes a folder here: report.html (self-contained, opens offline),
+  # the trade log (trades.csv / .parquet), daily equity, fills, orders, events,
+  # metrics.json, the config it used, run.json (parameters, command, versions,
+  # cached data) and a copy of the strategy file. `run --out` overrides it.
+  output_dir: results

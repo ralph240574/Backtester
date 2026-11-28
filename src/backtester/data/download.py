@@ -1,0 +1,372 @@
+"""Downloads one underlying's options data, a month at a time, into the cache.
+
+For each month:
+
+1. The underlying's raw daily and 30-minute bars (SIP feed by default).
+2. The contract universe: active and expired contracts expiring inside the DTE
+   window, with strikes inside the band around the month's price range.
+3. Pass 1: daily bars for every contract while its DTE is inside the window.
+4. Pick the contract-days that traded, with a strike inside the band around
+   that day's underlying low/high.
+5. Pass 2: 30-minute bars, only for contracts picked in step 4, over the span
+   of days they were picked.
+
+A month is recorded in the manifest only after all its files are written, so
+an interrupted download resumes at the month it stopped in.
+
+Before the months, cash dividends for the whole range are fetched (one request)
+unless the cache already covers it.
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+import pandas as pd
+
+from backtester.config import Config
+from backtester.data.cache import CACHE_SCHEMA_VERSION, Cache, DividendCoverage, MonthEntry
+from backtester.data.client import MAX_OPTION_SYMBOLS, AlpacaClient
+from backtester.data.frames import BAR_SCHEMA, bars_to_frame, contracts_to_frame, dividends_to_frame, empty_frame
+from backtester.sessions import day_end_iso, day_start_iso, trading_days
+
+log = logging.getLogger(__name__)
+
+DAILY = "1Day"
+INTRADAY = "30Min"
+
+# Alpaca filters corporate actions on the process date, which for a cash dividend
+# is the payable date: about six weeks after the ex-date for SPY. Ask for process
+# dates from a little before the range to well after it, then keep the ex-dates inside.
+DIVIDEND_PROCESS_LEAD = dt.timedelta(days=31)
+DIVIDEND_PROCESS_LAG = dt.timedelta(days=120)
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class MonthSpan:
+    month: str  # "YYYY-MM"
+    start: dt.date
+    end: dt.date
+
+
+@dataclass
+class MonthResult:
+    span: MonthSpan
+    skipped: bool
+    stats: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class DownloadReport:
+    underlying: str
+    months: list[MonthResult]
+
+    @property
+    def requests(self) -> int:
+        return sum(int(m.stats.get("requests", 0)) for m in self.months if not m.skipped)
+
+
+def month_spans(start: dt.date, end: dt.date) -> list[MonthSpan]:
+    """Split start..end (inclusive) into calendar-month pieces."""
+    spans = []
+    cursor = start
+    while cursor <= end:
+        next_month = (cursor.replace(day=1) + dt.timedelta(days=32)).replace(day=1)
+        spans.append(MonthSpan(f"{cursor:%Y-%m}", cursor, min(end, next_month - dt.timedelta(days=1))))
+        cursor = next_month
+    return spans
+
+
+def fingerprint(config: Config) -> str:
+    """Hash of every setting that changes what gets downloaded. A cached month
+    with a different fingerprint is downloaded again."""
+    payload = {
+        "cache_schema": CACHE_SCHEMA_VERSION,
+        "intraday": INTRADAY,
+        "stock_feed": config.alpaca.stock_feed,
+        "universe": config.universe.model_dump(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def chunked(items: Sequence[T], size: int) -> Iterator[list[T]]:
+    for i in range(0, len(items), size):
+        yield list(items[i : i + size])
+
+
+def _has_session(sessions: Sequence[dt.date], start: dt.date, end: dt.date) -> bool:
+    i = bisect.bisect_left(sessions, start)
+    return i < len(sessions) and sessions[i] <= end
+
+
+def eligible_windows(
+    contracts: pd.DataFrame,
+    sessions: Sequence[dt.date],
+    start: dt.date,
+    end: dt.date,
+    *,
+    dte_min: int,
+    dte_max: int,
+) -> pd.DataFrame:
+    """For each contract, the dates inside start..end when its DTE is inside the
+    window. Contracts whose window holds no trading session are dropped."""
+    rows = []
+    for symbol, expiration, strike in zip(contracts["symbol"], contracts["expiration"], contracts["strike"]):
+        window_start = max(start, expiration - dt.timedelta(days=dte_max))
+        window_end = min(end, expiration - dt.timedelta(days=dte_min))
+        if window_start <= window_end and _has_session(sessions, window_start, window_end):
+            rows.append((symbol, expiration, strike, window_start, window_end))
+    return pd.DataFrame(rows, columns=["symbol", "expiration", "strike", "window_start", "window_end"])
+
+
+def select_contract_days(
+    option_daily: pd.DataFrame,
+    contracts: pd.DataFrame,
+    stock_daily: pd.DataFrame,
+    *,
+    strike_band: float,
+    dte_min: int,
+    dte_max: int,
+) -> pd.DataFrame:
+    """Contract-days that traded, with DTE inside the window and a strike inside
+    the band around that day's underlying low/high."""
+    columns = ["symbol", "date", "expiration", "strike"]
+    traded = option_daily.loc[option_daily["volume"] > 0, ["symbol", "date"]]
+    if traded.empty:
+        return pd.DataFrame(columns=columns)
+    df = traded.merge(contracts[["symbol", "expiration", "strike"]], on="symbol")
+    df = df.merge(stock_daily[["date", "low", "high"]], on="date")
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+    dte = (pd.to_datetime(df["expiration"]) - pd.to_datetime(df["date"])).dt.days
+    in_band = (df["strike"] >= df["low"] * (1 - strike_band)) & (df["strike"] <= df["high"] * (1 + strike_band))
+    keep = dte.between(dte_min, dte_max) & in_band
+    return df.loc[keep, columns].reset_index(drop=True)
+
+
+class Downloader:
+    def __init__(self, client: AlpacaClient, cache: Cache, config: Config) -> None:
+        self.client = client
+        self.cache = cache
+        self.config = config
+
+    def download(
+        self, underlying: str, start: dt.date, end: dt.date, *, force: bool = False
+    ) -> DownloadReport:
+        """Download start..end month by month, skipping months already cached
+        with the same settings. `force` downloads them again anyway."""
+        underlying = underlying.upper()
+        self._dividends(underlying, start, end, force=force)
+        current = fingerprint(self.config)
+        manifest = self.cache.load_manifest(underlying)
+        results: list[MonthResult] = []
+        for span in month_spans(start, end):
+            entry = manifest.get(span.month)
+            if not force and entry is not None and entry.covers(current, span.start, span.end):
+                log.info("%s %s: already cached, skipping", underlying, span.month)
+                results.append(MonthResult(span, skipped=True, stats=entry.stats))
+                continue
+            fetch = span
+            if entry is not None and entry.fingerprint == current:
+                # Re-download the union, so a wider request never drops days already covered.
+                fetch = MonthSpan(span.month, min(span.start, entry.covered_from), max(span.end, entry.covered_through))
+            stats = self._download_month(underlying, fetch)
+            manifest[span.month] = MonthEntry(
+                fingerprint=current,
+                covered_from=fetch.start,
+                covered_through=fetch.end,
+                completed_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                stats=stats,
+            )
+            self.cache.save_manifest(underlying, manifest)
+            results.append(MonthResult(fetch, skipped=False, stats=stats))
+        return DownloadReport(underlying, results)
+
+    def _dividends(self, underlying: str, start: dt.date, end: dt.date, *, force: bool) -> None:
+        """Fetch cash dividends with ex-dates in start..end, widened to keep the
+        cached coverage one unbroken range. Skipped when the cache already covers it."""
+        coverage = self.cache.dividend_coverage(underlying)
+        if coverage is not None and not force and coverage.covers(start, end):
+            log.info("%s: dividends already cached for %s to %s", underlying, coverage.covered_from, coverage.covered_through)
+            return
+        if coverage is not None:
+            start, end = min(start, coverage.covered_from), max(end, coverage.covered_through)
+        records = self.client.cash_dividends(underlying, start - DIVIDEND_PROCESS_LEAD, end + DIVIDEND_PROCESS_LAG)
+        frame = dividends_to_frame(records)
+        keep = (frame["symbol"] == underlying) & (frame["ex_date"] >= start) & (frame["ex_date"] <= end)
+        frame = frame[keep].reset_index(drop=True)
+        fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        self.cache.write_dividends(underlying, frame, DividendCoverage(start, end, fetched_at))
+        log.info(
+            "%s: %d cash dividends with ex-dates from %s to %s (%.4f a share in all)",
+            underlying, len(frame), start, end, frame["amount"].sum(),
+        )
+
+    def _download_month(self, underlying: str, span: MonthSpan) -> dict[str, float]:
+        universe = self.config.universe
+        requests_before = self.client.stats.requests
+        started = time.monotonic()
+        sessions = trading_days(span.start, span.end)
+        log.info(
+            "%s %s: downloading %s to %s (%d trading days)",
+            underlying, span.month, span.start, span.end, len(sessions),
+        )
+
+        stock_daily = self._stock_bars(underlying, DAILY, span)
+        stock_intraday = self._stock_bars(underlying, INTRADAY, span)
+        log.info("  underlying: %d daily and %s 30-minute bars", len(stock_daily), f"{len(stock_intraday):,}")
+
+        if stock_daily.empty:
+            log.warning("  no %s bars in this range, so no options to look up", underlying)
+            contracts = contracts_to_frame([])
+            option_daily = empty_frame(BAR_SCHEMA)
+            option_intraday = empty_frame(BAR_SCHEMA)
+            selected = pd.DataFrame(columns=["symbol", "date", "expiration", "strike"])
+        else:
+            contracts = self._contracts(underlying, span, stock_daily)
+            windows = eligible_windows(
+                contracts, sessions, span.start, span.end,
+                dte_min=universe.dte_min, dte_max=universe.dte_max,
+            )
+            option_daily = self._option_daily(windows)
+            selected = select_contract_days(
+                option_daily, contracts, stock_daily,
+                strike_band=universe.strike_band, dte_min=universe.dte_min, dte_max=universe.dte_max,
+            )
+            option_intraday = self._option_intraday(selected)
+
+        written = {
+            "stock_bars_1Day": stock_daily,
+            "stock_bars_30Min": stock_intraday,
+            "option_bars_1Day": option_daily,
+            "option_bars_30Min": option_intraday,
+        }
+        size = sum(self.cache.write_month(underlying, name, span.month, frame) for name, frame in written.items())
+        stats: dict[str, float] = {
+            "trading_days": len(sessions),
+            "requests": self.client.stats.requests - requests_before,
+            "seconds": round(time.monotonic() - started, 2),
+            "contracts": len(contracts),
+            "contracts_expired": int((contracts["status"] == "inactive").sum()),
+            "contract_days_traded": int((option_daily["volume"] > 0).sum()),
+            "contract_days_selected": len(selected),
+            "bars_stock_1Day": len(stock_daily),
+            "bars_stock_30Min": len(stock_intraday),
+            "bars_option_1Day": len(option_daily),
+            "bars_option_30Min": len(option_intraday),
+            "bytes": size,
+        }
+        log.info(
+            "  done: %s requests in %.0fs, %s 30-minute option bars",
+            f"{int(stats['requests']):,}", stats["seconds"], f"{int(stats['bars_option_30Min']):,}",
+        )
+        return stats
+
+    def _stock_bars(self, underlying: str, timeframe: str, span: MonthSpan) -> pd.DataFrame:
+        bars = self.client.stock_bars(
+            underlying, timeframe, day_start_iso(span.start), day_end_iso(span.end),
+            feed=self.config.alpaca.stock_feed,
+        )
+        frame = bars_to_frame({underlying: bars})
+        frame = frame[(frame["date"] >= span.start) & (frame["date"] <= span.end)]
+        return frame.reset_index(drop=True)
+
+    def _contracts(self, underlying: str, span: MonthSpan, stock_daily: pd.DataFrame) -> pd.DataFrame:
+        universe = self.config.universe
+        strike_gte = math.floor(stock_daily["low"].min() * (1 - universe.strike_band))
+        strike_lte = math.ceil(stock_daily["high"].max() * (1 + universe.strike_band))
+        expiration_gte = span.start + dt.timedelta(days=universe.dte_min)
+        expiration_lte = span.end + dt.timedelta(days=universe.dte_max)
+        statuses = ("active", "inactive") if universe.include_expired else ("active",)
+        records = []
+        for status in statuses:
+            records.extend(
+                self.client.option_contracts(
+                    underlying,
+                    expiration_gte=expiration_gte,
+                    expiration_lte=expiration_lte,
+                    status=status,
+                    strike_gte=strike_gte,
+                    strike_lte=strike_lte,
+                )
+            )
+        contracts = contracts_to_frame(records)
+        contracts = contracts[contracts["underlying_symbol"] == underlying]
+        adjusted = int((~contracts["standard"].astype(bool)).sum())
+        if universe.standard_only:
+            contracts = contracts[contracts["standard"].astype(bool)]
+        contracts = contracts.reset_index(drop=True)
+        self.cache.upsert_contracts(underlying, contracts)
+        log.info(
+            "  contracts: %s expiring %s to %s with strikes %d to %d (%s expired%s)",
+            f"{len(contracts):,}", expiration_gte, expiration_lte, strike_gte, strike_lte,
+            f"{int((contracts['status'] == 'inactive').sum()):,}",
+            f", {adjusted:,} adjusted skipped" if universe.standard_only and adjusted else "",
+        )
+        return contracts
+
+    def _option_daily(self, windows: pd.DataFrame) -> pd.DataFrame:
+        if windows.empty:
+            return empty_frame(BAR_SCHEMA)
+        batches = []
+        ordered = windows.sort_values(["window_start", "window_end", "expiration", "strike"], kind="stable")
+        for (window_start, window_end), group in ordered.groupby(["window_start", "window_end"], sort=True):
+            for symbols in chunked(group["symbol"].tolist(), MAX_OPTION_SYMBOLS):
+                batches.append((symbols, window_start, window_end))
+        log.info("  pass 1: daily bars for %s contracts in %d batches", f"{len(windows):,}", len(batches))
+        return self._fetch_option_batches(batches, DAILY, "pass 1")
+
+    def _option_intraday(self, selected: pd.DataFrame) -> pd.DataFrame:
+        if selected.empty:
+            log.info("  pass 2: no contract-days traded inside the band")
+            return empty_frame(BAR_SCHEMA)
+        batches = []
+        contract_count = 0
+        for _, group in selected.groupby("expiration", sort=True):
+            per_symbol = (
+                group.assign(day=pd.to_datetime(group["date"]))
+                .groupby("symbol")
+                .agg(strike=("strike", "first"), first_day=("day", "min"), last_day=("day", "max"))
+                .sort_values("strike", kind="stable")
+            )
+            contract_count += len(per_symbol)
+            for chunk in chunked(list(per_symbol.itertuples()), MAX_OPTION_SYMBOLS):
+                window_start = min(row.first_day for row in chunk).date()
+                window_end = max(row.last_day for row in chunk).date()
+                batches.append(([row.Index for row in chunk], window_start, window_end))
+        log.info(
+            "  pass 2: 30-minute bars for %s contracts (%s contract-days) in %d batches",
+            f"{contract_count:,}", f"{len(selected):,}", len(batches),
+        )
+        return self._fetch_option_batches(batches, INTRADAY, "pass 2")
+
+    def _fetch_option_batches(
+        self, batches: list[tuple[list[str], dt.date, dt.date]], timeframe: str, label: str
+    ) -> pd.DataFrame:
+        frames = []
+        report_every = max(1, -(-len(batches) // 4))  # about four progress lines per pass
+        for i, (symbols, window_start, window_end) in enumerate(batches, start=1):
+            bars = self.client.option_bars(symbols, timeframe, day_start_iso(window_start), day_end_iso(window_end))
+            frame = bars_to_frame(bars)
+            if not frame.empty:
+                frames.append(frame)
+            if len(batches) > 4 and (i % report_every == 0 or i == len(batches)):
+                log.info(
+                    "    %s: %d of %d batches (%s requests so far)",
+                    label, i, len(batches), f"{self.client.stats.requests:,}",
+                )
+        if not frames:
+            return empty_frame(BAR_SCHEMA)
+        df = pd.concat(frames, ignore_index=True).drop_duplicates(["symbol", "timestamp"], keep="last")
+        return df.sort_values(["symbol", "timestamp"], kind="stable").reset_index(drop=True)
