@@ -9,6 +9,12 @@ Option bars outside regular hours close at 99. The daily bar's close (the
 official close, with the closing auction) is OFFICIAL_CLOSE_OFFSET above the
 last regular-hours 30-minute close, so settlement tests can tell them apart.
 
+build_market_cache(..., five_minute=True) also writes 5-minute bars (and their
+"months_5Min" manifest entry) on the same price path: the underlying's bar
+starting t minutes after the open closes at 500 + t / 30, so a 30-minute bar
+closes where it always did and 5-minute bars step by 1/6 in between. Option bars
+are priced with BSM at VOL against the same bar's close, as at 30 minutes.
+
 build_market_cache(..., split=2) makes Monday the ex-date of a 2-for-1 split:
 Monday's regular-hours stock bars and official close are halved, and every
 contract trading on Monday does so under its renamed symbol (strike / 2) at half
@@ -34,6 +40,8 @@ from backtester.sessions import NY, UTC, session, session_close
 from backtester.symbols import occ_symbol, parse_occ
 
 DAYS = [dt.date(2024, 3, 8), dt.date(2024, 3, 11)]
+THIRTY = pd.Timedelta(minutes=30)
+FIVE = pd.Timedelta(minutes=5)
 VOL = 0.20
 EXTENDED_STOCK = 999.0
 EXTENDED_OPTION = 99.0
@@ -53,12 +61,13 @@ CONTRACTS: dict[str, list[dt.date] | list[dt.time]] = {
 EXTENDED_OPTION_BARS = {"SPY240419C00510000": [dt.time(7, 30), dt.time(16, 0)]}
 
 
-def stock_close(day: dt.date, start: pd.Timestamp) -> float:
-    """Close of the underlying's 30-minute bar starting at `start`."""
+def stock_close(day: dt.date, start: pd.Timestamp, bar: pd.Timedelta = THIRTY) -> float:
+    """Close of the underlying's `bar` bar starting at `start`: 500 plus a dollar per
+    30 minutes since the open (whole dollars for 30-minute bars)."""
     sess = session(day)
-    if start < sess.open or start + pd.Timedelta(minutes=30) > sess.close:
+    if start < sess.open or start + bar > sess.close:
         return EXTENDED_STOCK
-    return 500.0 + (start - sess.open) // pd.Timedelta(minutes=30)
+    return 500.0 + (start - sess.open) / THIRTY
 
 
 def _bar(symbol: str, start: pd.Timestamp, day: dt.date, close: float, volume: int = 10) -> dict:
@@ -73,13 +82,13 @@ def _ny(day: dt.date, time: dt.time) -> pd.Timestamp:
     return pd.Timestamp(dt.datetime.combine(day, time, tzinfo=NY)).tz_convert(UTC)
 
 
-def stock_bars() -> pd.DataFrame:
+def stock_bars(bar: pd.Timedelta = THIRTY) -> pd.DataFrame:
     rows = []
     for day in DAYS:
         start = _ny(day, dt.time(4, 0))
         while start < _ny(day, dt.time(20, 0)):
-            rows.append(_bar("SPY", start, day, stock_close(day, start), volume=1000))
-            start += pd.Timedelta(minutes=30)
+            rows.append(_bar("SPY", start, day, stock_close(day, start, bar), volume=1000))
+            start += bar
     return pd.DataFrame(rows)
 
 
@@ -96,11 +105,11 @@ def daily_bars() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def option_price(symbol: str, day: dt.date, start: pd.Timestamp, config: Config) -> float:
+def option_price(symbol: str, day: dt.date, start: pd.Timestamp, config: Config, bar: pd.Timedelta = THIRTY) -> float:
     occ = parse_occ(symbol)
-    end = start + pd.Timedelta(minutes=30)
+    end = start + bar
     tte = (session_close(occ.expiration) - end).total_seconds() / SECONDS_PER_YEAR
-    spot = stock_close(day, start)
+    spot = stock_close(day, start, bar)
     price = BlackScholesMerton().price(
         spot, occ.strike, tte, config.pricing.risk_free_rate, config.pricing.dividend_yield("SPY"),
         VOL, occ.type == "call",
@@ -123,7 +132,7 @@ def wide_contracts() -> dict[str, list[dt.date]]:
     return contracts
 
 
-def option_bars(config: Config, contracts: dict | None = None) -> pd.DataFrame:
+def option_bars(config: Config, contracts: dict | None = None, bar: pd.Timedelta = THIRTY) -> pd.DataFrame:
     rows = []
     for symbol, when in (CONTRACTS if contracts is None else contracts).items():
         if when and isinstance(when[0], dt.time):
@@ -136,8 +145,8 @@ def option_bars(config: Config, contracts: dict | None = None) -> pd.DataFrame:
                 start = sess.open
                 while start < sess.close:
                     starts.append((day, start))
-                    start += pd.Timedelta(minutes=30)
-        rows += [_bar(symbol, start, day, option_price(symbol, day, start, config)) for day, start in starts]
+                    start += bar
+        rows += [_bar(symbol, start, day, option_price(symbol, day, start, config, bar)) for day, start in starts]
     for symbol, times in EXTENDED_OPTION_BARS.items():
         rows += [_bar(symbol, _ny(DAYS[1], t), DAYS[1], EXTENDED_OPTION) for t in times]
     return pd.DataFrame(rows).sort_values(["symbol", "timestamp"]).reset_index(drop=True)
@@ -163,11 +172,13 @@ def build_market_cache(
     mutate_daily: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     contracts: dict | None = None,
     split: int | None = None,
+    five_minute: bool = False,
 ) -> Cache:
     """Write the synthetic month into a cache at `root`. `mutate(options, stock)` can
     edit the 30-minute bars first, and `mutate_daily(daily)` the daily stock bars.
     `contracts` replaces CONTRACTS, e.g. with wide_contracts(). `split` makes Monday
-    the ex-date of a `split`-for-1 split (see the module docstring)."""
+    the ex-date of a `split`-for-1 split, and `five_minute` adds 5-minute bars (see
+    the module docstring); `mutate` edits those too."""
     cache = Cache(root)
     options, stock, daily = option_bars(config, contracts), stock_bars(), daily_bars()
     records = contract_records(contracts)
@@ -185,6 +196,15 @@ def build_market_cache(
     cache.upsert_contracts("SPY", contracts_to_frame(records))
     entry = MonthEntry(fingerprint(config), dt.date(2024, 3, 1), dt.date(2024, 3, 15), "2024-03-16T00:00:00+00:00")
     cache.save_manifest("SPY", {"2024-03": entry})
+    if five_minute:
+        options5, stock5 = option_bars(config, contracts, FIVE), stock_bars(FIVE)
+        if mutate is not None:
+            options5, stock5 = mutate(options5, stock5)
+        for frame in (options5, stock5):
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        cache.write_month("SPY", "option_bars_5Min", "2024-03", options5[BAR_SCHEMA.names])
+        cache.write_month("SPY", "stock_bars_5Min", "2024-03", stock5[BAR_SCHEMA.names])
+        cache.save_manifest("SPY", {"2024-03": entry}, "5Min")
     return cache
 
 

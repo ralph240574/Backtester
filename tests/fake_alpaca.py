@@ -4,7 +4,8 @@ The underlying trades flat at 500 (daily low 495, high 505). Contracts expire
 every Friday from 2024-02-02, strikes 400-600. A contract trades on a day when
 (strike // 2 + day ordinal) % 3 != 0, so about two days in three. Each trading
 day has three 30-minute option bars (9:30, 12:00, 15:30 New York) and 30-minute
-stock bars from 4:00 to 19:30, extended hours included, like the real feed.
+stock bars from 4:00 to 19:30, extended hours included, like the real feed. At 5
+minutes: option bars at 9:30, 9:35, 12:00 and 15:55, stock bars from 4:00 to 19:55.
 
 Cash dividends are SPY's real ones around 2024. Like Alpaca, the corporate-actions
 endpoint filters on the process date (the payable date), not the ex-date. SPY has
@@ -248,6 +249,10 @@ def _bar_times(day: dt.date, timeframe: str, *, extended: bool) -> list[dt.datet
         if extended:
             return [at(4 + i // 2, 30 * (i % 2)) for i in range(32)]  # 4:00 to 19:30
         return [at(9, 30), at(12, 0), at(15, 30)]
+    if timeframe == "5Min":
+        if extended:
+            return [at(4 + i // 12, 5 * (i % 12)) for i in range(16 * 12)]  # 4:00 to 19:55
+        return [at(9, 30), at(9, 35), at(12, 0), at(15, 55)]
     raise ValueError(f"fake does not serve timeframe {timeframe}")
 
 

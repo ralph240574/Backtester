@@ -16,6 +16,12 @@ an interrupted download resumes at the month it stopped in.
 
 Before the months, cash dividends and stock splits for the whole range are
 fetched (one request) unless the cache already covers both.
+
+With bars="5Min", each month also gets 5-minute bars, after its 30-minute
+download (or straight away when that's cached): the same contract-days, picked
+again from the cached daily bars, so only the stock bars and pass 2 run again,
+at 5 minutes. The manifest's "months_5Min" section records them, with the
+fingerprint of the 30-minute month they were built on.
 """
 
 from __future__ import annotations
@@ -50,6 +56,9 @@ log = logging.getLogger(__name__)
 
 DAILY = "1Day"
 INTRADAY = "30Min"
+#: Intraday bar sizes `download` can fetch: the standard 30-minute bars, plus 5-minute ones on request.
+BAR_CHOICES = ("30Min", "5Min")
+_BAR_WORDS = {"30Min": "30-minute", "5Min": "5-minute"}
 
 # Alpaca filters corporate actions on the process date, which for a cash dividend
 # is the payable date: about six weeks after the ex-date for SPY (for a split it's
@@ -74,6 +83,10 @@ class MonthResult:
     span: MonthSpan
     skipped: bool
     stats: dict[str, float] = field(default_factory=dict)
+    #: The 5-minute add-on, with bars="5Min": whether it was already cached, and its stats.
+    #: None when 5-minute bars weren't asked for.
+    fine_skipped: bool | None = None
+    fine_stats: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -83,7 +96,9 @@ class DownloadReport:
 
     @property
     def requests(self) -> int:
-        return sum(int(m.stats.get("requests", 0)) for m in self.months if not m.skipped)
+        base = sum(int(m.stats.get("requests", 0)) for m in self.months if not m.skipped)
+        fine = sum(int(m.fine_stats.get("requests", 0)) for m in self.months if m.fine_skipped is False)
+        return base + fine
 
 
 def month_spans(start: dt.date, end: dt.date) -> list[MonthSpan]:
@@ -171,36 +186,112 @@ class Downloader:
         self.config = config
 
     def download(
-        self, underlying: str, start: dt.date, end: dt.date, *, force: bool = False
+        self, underlying: str, start: dt.date, end: dt.date, *, force: bool = False, bars: str = INTRADAY
     ) -> DownloadReport:
         """Download start..end month by month, skipping months already cached
-        with the same settings. `force` downloads them again anyway."""
+        with the same settings. `force` downloads them again anyway. bars="5Min"
+        adds 5-minute bars to each month as well (see the module docstring)."""
+        if bars not in BAR_CHOICES:
+            raise ValueError(f"Unknown bar size {bars!r}; expected one of {', '.join(BAR_CHOICES)}.")
         underlying = underlying.upper()
         self._corporate_actions(underlying, start, end, force=force)
         current = fingerprint(self.config)
         manifest = self.cache.load_manifest(underlying)
+        fine = self.cache.load_manifest(underlying, "5Min") if bars == "5Min" else {}
         results: list[MonthResult] = []
         for span in month_spans(start, end):
             entry = manifest.get(span.month)
             if not force and entry is not None and entry.covers(current, span.start, span.end):
                 log.info("%s %s: already cached, skipping", underlying, span.month)
-                results.append(MonthResult(span, skipped=True, stats=entry.stats))
-                continue
-            fetch = span
-            if entry is not None and entry.fingerprint == current:
-                # Re-download the union, so a wider request never drops days already covered.
-                fetch = MonthSpan(span.month, min(span.start, entry.covered_from), max(span.end, entry.covered_through))
-            stats = self._download_month(underlying, fetch)
-            manifest[span.month] = MonthEntry(
-                fingerprint=current,
-                covered_from=fetch.start,
-                covered_through=fetch.end,
-                completed_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                stats=stats,
-            )
-            self.cache.save_manifest(underlying, manifest)
-            results.append(MonthResult(fetch, skipped=False, stats=stats))
+                result = MonthResult(span, skipped=True, stats=entry.stats)
+            else:
+                fetch = span
+                if entry is not None and entry.fingerprint == current:
+                    # Re-download the union, so a wider request never drops days already covered.
+                    fetch = MonthSpan(
+                        span.month, min(span.start, entry.covered_from), max(span.end, entry.covered_through)
+                    )
+                stats = self._download_month(underlying, fetch)
+                entry = manifest[span.month] = MonthEntry(
+                    fingerprint=current,
+                    covered_from=fetch.start,
+                    covered_through=fetch.end,
+                    completed_at=_now(),
+                    stats=stats,
+                )
+                self.cache.save_manifest(underlying, manifest)
+                result = MonthResult(fetch, skipped=False, stats=stats)
+            if bars == "5Min":
+                self._add_5min(underlying, span.month, entry, fine, result, force=force)
+            results.append(result)
         return DownloadReport(underlying, results)
+
+    def _add_5min(
+        self,
+        underlying: str,
+        month: str,
+        base: MonthEntry,
+        fine: dict[str, MonthEntry],
+        result: MonthResult,
+        *,
+        force: bool,
+    ) -> None:
+        """Give a cached month 5-minute bars for the days its 30-minute download covers."""
+        existing = fine.get(month)
+        if not force and existing is not None and existing.covers(base.fingerprint, base.covered_from, base.covered_through):
+            log.info("%s %s: 5-minute bars already cached, skipping", underlying, month)
+            result.fine_skipped, result.fine_stats = True, existing.stats
+            return
+        span = MonthSpan(month, base.covered_from, base.covered_through)
+        stats = self._download_month_5min(underlying, span)
+        fine[month] = MonthEntry(
+            fingerprint=base.fingerprint,
+            covered_from=span.start,
+            covered_through=span.end,
+            completed_at=_now(),
+            stats=stats,
+        )
+        self.cache.save_manifest(underlying, fine, "5Min")
+        result.fine_skipped, result.fine_stats = False, stats
+
+    def _download_month_5min(self, underlying: str, span: MonthSpan) -> dict[str, float]:
+        """5-minute stock bars and pass 2 at 5 minutes, for the contract-days the
+        month's 30-minute download picked (chosen again from its cached daily bars)."""
+        universe = self.config.universe
+        requests_before = self.client.stats.requests
+        started = time.monotonic()
+        sessions = trading_days(span.start, span.end)
+        log.info("%s %s: 5-minute bars for %s to %s (%d trading days)", underlying, span.month, span.start,
+                 span.end, len(sessions))
+        stock_daily = self.cache.read(underlying, "stock_bars_1Day", span.start, span.end)
+        option_daily = self.cache.read(underlying, "option_bars_1Day", span.start, span.end)
+        if stock_daily.empty:
+            stock_intraday = option_intraday = empty_frame(BAR_SCHEMA)
+            selected = pd.DataFrame(columns=["symbol", "date", "expiration", "strike"])
+        else:
+            stock_intraday = self._stock_bars(underlying, "5Min", span)
+            log.info("  underlying: %s 5-minute bars", f"{len(stock_intraday):,}")
+            selected = select_contract_days(
+                option_daily, self.cache.contracts(underlying), stock_daily,
+                strike_band=universe.strike_band, dte_min=universe.dte_min, dte_max=universe.dte_max,
+            )
+            option_intraday = self._option_intraday(selected, "5Min")
+        size = self.cache.write_month(underlying, "stock_bars_5Min", span.month, stock_intraday)
+        size += self.cache.write_month(underlying, "option_bars_5Min", span.month, option_intraday)
+        stats: dict[str, float] = {
+            "trading_days": len(sessions),
+            "requests": self.client.stats.requests - requests_before,
+            "seconds": round(time.monotonic() - started, 2),
+            "contract_days_selected": len(selected),
+            "bars_stock_5Min": len(stock_intraday),
+            "bars_option_5Min": len(option_intraday),
+            "bytes": size,
+        }
+        log.info(
+            "  done: %s requests in %.0fs, %s 5-minute option bars",
+            f"{int(stats['requests']):,}", stats["seconds"], f"{int(stats['bars_option_5Min']):,}",
+        )
+        return stats
 
     def _corporate_actions(self, underlying: str, start: dt.date, end: dt.date, *, force: bool) -> None:
         """Fetch cash dividends and splits with ex-dates in start..end, in one request,
@@ -350,7 +441,7 @@ class Downloader:
         log.info("  pass 1: daily bars for %s contracts in %d batches", f"{len(windows):,}", len(batches))
         return self._fetch_option_batches(batches, DAILY, "pass 1")
 
-    def _option_intraday(self, selected: pd.DataFrame) -> pd.DataFrame:
+    def _option_intraday(self, selected: pd.DataFrame, timeframe: str = INTRADAY) -> pd.DataFrame:
         if selected.empty:
             log.info("  pass 2: no contract-days traded inside the band")
             return empty_frame(BAR_SCHEMA)
@@ -369,10 +460,10 @@ class Downloader:
                 window_end = max(row.last_day for row in chunk).date()
                 batches.append(([row.Index for row in chunk], window_start, window_end))
         log.info(
-            "  pass 2: 30-minute bars for %s contracts (%s contract-days) in %d batches",
-            f"{contract_count:,}", f"{len(selected):,}", len(batches),
+            "  pass 2: %s bars for %s contracts (%s contract-days) in %d batches",
+            _BAR_WORDS[timeframe], f"{contract_count:,}", f"{len(selected):,}", len(batches),
         )
-        return self._fetch_option_batches(batches, INTRADAY, "pass 2")
+        return self._fetch_option_batches(batches, timeframe, "pass 2")
 
     def _fetch_option_batches(
         self, batches: list[tuple[list[str], dt.date, dt.date]], timeframe: str, label: str
@@ -393,3 +484,7 @@ class Downloader:
             return empty_frame(BAR_SCHEMA)
         df = pd.concat(frames, ignore_index=True).drop_duplicates(["symbol", "timestamp"], keep="last")
         return df.sort_values(["symbol", "timestamp"], kind="stable").reset_index(drop=True)
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")

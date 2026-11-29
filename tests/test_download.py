@@ -16,9 +16,11 @@ MARCH_1 = dt.date(2024, 3, 1)
 MARCH_15 = dt.date(2024, 3, 15)
 
 
-def run(make_client, config: Config, start=MARCH_1, end=MARCH_15, *, target=None, force=False):
+def run(make_client, config: Config, start=MARCH_1, end=MARCH_15, *, target=None, force=False, bars="30Min"):
     with make_client(target=target) as client:
-        return Downloader(client, Cache(config.data.cache_dir), config).download("SPY", start, end, force=force)
+        return Downloader(client, Cache(config.data.cache_dir), config).download(
+            "SPY", start, end, force=force, bars=bars
+        )
 
 
 def test_month_spans_split_on_calendar_months():
@@ -223,3 +225,56 @@ def test_select_contract_days_needs_trades_and_band(strike, volume, expected):
     stock_daily = pd.DataFrame({"date": [day], "low": [495.0], "high": [505.0]})
     selected = select_contract_days(option_daily, contracts, stock_daily, strike_band=0.15, dte_min=0, dte_max=90)
     assert (len(selected) == 1) is expected
+
+
+# 5-minute bars
+
+
+def test_5_minute_bars_reuse_the_cached_months_contract_days(make_client, config, cache, fake):
+    run(make_client, config)
+    first_calls = len(fake.calls)
+    pass2_30 = {s for c in fake.calls_to("/v1beta1/options/bars") if c["timeframe"] == "30Min"
+                for s in c["symbols"].split(",")}
+    report = run(make_client, config, bars="5Min")
+    new_calls = fake.calls[first_calls:]
+    # No contracts, pass-1 daily bars or corporate actions: only 5-minute stock bars and pass 2.
+    assert {(path, params["timeframe"]) for path, params in new_calls} == {
+        ("/v2/stocks/bars", "5Min"), ("/v1beta1/options/bars", "5Min"),
+    }
+    pass2_5 = {s for path, c in new_calls if path == "/v1beta1/options/bars" for s in c["symbols"].split(",")}
+    assert pass2_5 == pass2_30  # the same contract-days, picked again from the cached daily bars
+
+    (month,) = report.months
+    assert month.skipped and month.fine_skipped is False and month.fine_stats["bars_option_5Min"] > 0
+    stock = cache.read("SPY", "stock_bars_5Min")
+    assert len(stock) == len(trading_days(MARCH_1, MARCH_15)) * 192  # 4:00 to 19:55, extended hours kept
+    options = cache.read("SPY", "option_bars_5Min")
+    times = set(options["timestamp"].dt.tz_convert("America/New_York").dt.strftime("%H:%M"))
+    assert times == {"09:30", "09:35", "12:00", "15:55"}
+    base, fine = cache.load_manifest("SPY")["2024-03"], cache.load_manifest("SPY", "5Min")["2024-03"]
+    assert (fine.fingerprint, fine.covered_from, fine.covered_through) == (
+        base.fingerprint, base.covered_from, base.covered_through,
+    )
+
+    calls = len(fake.calls)
+    again = run(make_client, config, bars="5Min")
+    assert len(fake.calls) == calls and again.months[0].fine_skipped is True
+
+
+def test_5_minute_bars_for_an_uncached_month_download_it_first(make_client, config, cache, fake):
+    report = run(make_client, config, bars="5Min")
+    (month,) = report.months
+    assert not month.skipped and month.fine_skipped is False
+    assert report.requests == month.stats["requests"] + month.fine_stats["requests"]
+    assert not cache.read("SPY", "option_bars_30Min").empty and not cache.read("SPY", "option_bars_5Min").empty
+
+
+def test_new_settings_make_the_5_minute_bars_download_again(make_client, config, cache, fake):
+    run(make_client, config, bars="5Min")
+    narrower = config.model_copy(update={"universe": UniverseSettings(strike_band=0.05)})
+    run(make_client, narrower)  # 30-minute only: the 5-minute month no longer matches it
+    base, fine = cache.load_manifest("SPY")["2024-03"], cache.load_manifest("SPY", "5Min")["2024-03"]
+    assert fine.fingerprint != base.fingerprint
+    report = run(make_client, narrower, bars="5Min")
+    assert report.months[0].skipped and report.months[0].fine_skipped is False
+    assert cache.load_manifest("SPY", "5Min")["2024-03"].fingerprint == base.fingerprint

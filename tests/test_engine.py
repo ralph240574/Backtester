@@ -16,7 +16,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from market_fixture import OFFICIAL_CLOSE_OFFSET, build_market_cache, official_close, option_price, stock_close
+from market_fixture import (
+    FIVE,
+    OFFICIAL_CLOSE_OFFSET,
+    build_market_cache,
+    official_close,
+    option_price,
+    stock_close,
+)
 
 from backtester.config import Config
 from backtester.data.cache import ExDateCoverage
@@ -176,6 +183,29 @@ def test_overnight_fills_carry_into_the_next_session(tmp_path):
     order = script.results[at(FRI, "16:00")]
     assert order.filled and order.filled_at == utc(MON, "10:30")
     assert order.fills[0].base_price == pytest.approx(px(config, C510_APR, MON, "09:30"))
+
+
+def run_5min(config: Config, strategy: Strategy) -> BacktestResult:
+    cache = build_market_cache(config.data.cache_dir, config, five_minute=True)
+    return Backtest(strategy, config, FRI, MON, market=MarketData(cache, config), splits=Splits()).run()
+
+
+def test_five_minute_steps_fill_at_the_five_minute_bar(tmp_path):
+    config = make_config(tmp_path, session={"step": "5Min"})
+    script = Script({at(MON, "10:05"): lambda ctx: ctx.open([buy(C505)])})
+    result = run_5min(config, script)
+    order = script.results[at(MON, "10:05")]
+    assert order.filled and order.filled_at == utc(MON, "10:05")
+    base = option_price(C505, MON, utc(MON, "10:00"), config, FIVE)  # the 10:00-10:05 bar's close
+    assert order.fills[0].base_price == pytest.approx(base) and order.fills[0].price == pytest.approx(base + SLIP)
+    assert len(result.equity) == 2 * 78
+
+    config = make_config(tmp_path / "next", session={"step": "5Min"}, execution={"fill_price": "next_open"})
+    script = Script({at(MON, "10:05"): lambda ctx: ctx.open([buy(C505)])})
+    run_5min(config, script)
+    order = script.results[at(MON, "10:05")]
+    assert order.filled and order.filled_at == utc(MON, "10:10")
+    assert order.fills[0].base_price == pytest.approx(option_price(C505, MON, utc(MON, "10:05"), config, FIVE))
 
 
 def test_next_vwap_fills_at_the_next_steps_vwap(tmp_path):

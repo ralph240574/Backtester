@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import enum
 import logging
 import shlex
 import time
@@ -43,6 +44,33 @@ def _fail(exc: Exception) -> None:
     raise typer.Exit(code=1)
 
 
+class BarsChoice(str, enum.Enum):
+    m30 = "30Min"
+    m5 = "5Min"
+
+
+class StepChoice(str, enum.Enum):
+    m5 = "5Min"
+    m10 = "10Min"
+    m15 = "15Min"
+    m30 = "30Min"
+    h1 = "1Hour"
+
+
+StepOption = Annotated[
+    Optional[StepChoice],
+    typer.Option(help="Decision step, overriding session.step. 5Min, 10Min and 15Min need 5-minute bars "
+                      "(download --bars 5Min)."),
+]
+
+
+def _with_step(cfg, step: StepChoice | None):
+    """The config with session.step replaced by `step`, if given."""
+    if step is None:
+        return cfg
+    return cfg.model_copy(update={"session": cfg.session.model_copy(update={"step": step.value})})
+
+
 @app.command()
 def download(
     start: Annotated[dt.datetime, typer.Option(formats=["%Y-%m-%d"], help="First day, YYYY-MM-DD.")],
@@ -50,9 +78,13 @@ def download(
     underlying: UnderlyingOption = "SPY",
     config: ConfigOption = None,
     force: Annotated[bool, typer.Option(help="Download months again even if cached.")] = False,
+    bars: Annotated[
+        BarsChoice,
+        typer.Option(help="Intraday bars: 30Min (always downloaded), or 5Min to add 5-minute bars too."),
+    ] = BarsChoice.m30,
     verbose: Annotated[bool, typer.Option(help="Debug logging.")] = False,
 ) -> None:
-    """Download contracts and daily + 30-minute bars into the local cache."""
+    """Download contracts and daily + 30-minute bars (and 5-minute bars with --bars 5Min) into the local cache."""
     _setup_logging(verbose)
     try:
         cfg = load_config(config)
@@ -60,7 +92,7 @@ def download(
         credentials = load_credentials()
         cache = Cache(cfg.data.cache_dir)
         with AlpacaClient(credentials, cfg.alpaca) as client:
-            report = Downloader(client, cache, cfg).download(underlying, first, last, force=force)
+            report = Downloader(client, cache, cfg).download(underlying, first, last, force=force, bars=bars.value)
     except (ConfigError, AlpacaError) as exc:
         _fail(exc)
     except KeyboardInterrupt:
@@ -94,13 +126,14 @@ def chain(
         Optional[dt.datetime], typer.Option(formats=["%Y-%m-%d"], help="Show this expiration instead.")
     ] = None,
     strikes: Annotated[int, typer.Option(help="Strikes to show on each side of the money.")] = 8,
+    step: StepOption = None,
     config: ConfigOption = None,
     verbose: Annotated[bool, typer.Option(help="Debug logging.")] = False,
 ) -> None:
     """Print the option chain as of a time, from the cache (no network)."""
     _setup_logging(verbose)
     try:
-        cfg = load_config(config)
+        cfg = _with_step(load_config(config), step)
         when = _parse_ny_time(at)
         market = MarketData(Cache(cfg.data.cache_dir), cfg)
         frame = market.get_chain(underlying, when)
@@ -122,6 +155,7 @@ def run(
         Optional[list[str]],
         typer.Option("--param", "-p", help="Override a strategy parameter: NAME=VALUE. Repeatable."),
     ] = None,
+    step: StepOption = None,
     config: ConfigOption = None,
     trades: Annotated[bool, typer.Option(help="List every trade.")] = False,
     verbose: Annotated[bool, typer.Option(help="Log each rejection, exit, settlement and skipped entry.")] = False,
@@ -133,7 +167,7 @@ def run(
     """Backtest a strategy on cached data (no network) and write its report."""
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(message)s", force=True)
     try:
-        cfg = load_config(config)
+        cfg = _with_step(load_config(config), step)
         cls = load_strategy_class(strategy_file, strategy)
         instance = cls(**parse_params(cls, param or []))
         typer.echo(f"Running {instance.name} on {instance.underlying.upper()} from {start:%Y-%m-%d} to {end:%Y-%m-%d}...")
@@ -152,7 +186,7 @@ def run(
         folder = save_run(
             result, instance, metrics, out or cfg.report.output_dir, strategy_file=strategy_file,
             requested=(start.date(), end.date()), seconds=seconds,
-            command=_run_command(strategy_file, start, end, strategy, param or [], config),
+            command=_run_command(strategy_file, start, end, strategy, param or [], config, step),
         )
         typer.echo("")
         typer.echo(f"Report: {folder / 'report.html'}")
@@ -160,13 +194,21 @@ def run(
 
 
 def _run_command(
-    strategy_file: Path, start: dt.datetime, end: dt.datetime, name: str | None, params: list[str], config: Path | None
+    strategy_file: Path,
+    start: dt.datetime,
+    end: dt.datetime,
+    name: str | None,
+    params: list[str],
+    config: Path | None,
+    step: StepChoice | None = None,
 ) -> str:
     """The `run` command that repeats this backtest (without output options)."""
     parts = ["python -m backtester run", shlex.quote(str(strategy_file)), f"--start {start:%Y-%m-%d}", f"--end {end:%Y-%m-%d}"]
     if name:
         parts.append(f"-s {shlex.quote(name)}")
     parts += [f"-p {shlex.quote(p)}" for p in params]
+    if step is not None:
+        parts.append(f"--step {step.value}")
     if config is not None:
         parts.append(f"-c {shlex.quote(str(config))}")
     return " ".join(parts)
@@ -215,7 +257,8 @@ def format_chain(
     calls = rows[rows["type"] == "call"].set_index("strike")
     puts = rows[rows["type"] == "put"].set_index("strike")
     days = (expiration - attrs["session"]).days
-    lines += ["", f"Expiration {expiration} ({days} DTE). 'last' is when the last 30-minute bar with trades ended.", ""]
+    bar_words = {"30Min": "30-minute", "5Min": "5-minute"}.get(attrs.get("bars", "30Min"), "intraday")
+    lines += ["", f"Expiration {expiration} ({days} DTE). 'last' is when the last {bar_words} bar with trades ended.", ""]
     side = f"{'close':>8}{'volume':>8}{'last':>7}{'iv':>8}{'delta':>8}"
     lines.append(f"{'calls':^39}{'':12}{'puts':^39}")
     lines.append(f"{side}  {'strike':^8}  {side}")

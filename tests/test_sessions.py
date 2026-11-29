@@ -9,6 +9,7 @@ from backtester.sessions import (
     NY,
     UTC,
     aggregate_steps,
+    bars_for_step,
     is_session,
     regular_hours,
     session,
@@ -99,7 +100,7 @@ def test_regular_hours_drops_bars_after_an_early_close():
 
 
 def test_regular_hours_rejects_bars_off_the_half_hour():
-    with pytest.raises(ValueError, match="30-minute bars"):
+    with pytest.raises(ValueError, match="30-minute boundary"):
         regular_hours(bars("2024-03-13", ["09:45"]))
 
 
@@ -171,3 +172,42 @@ def test_step_at_or_before():
 def test_step_at_or_before_rejects_naive_times():
     with pytest.raises(ValueError, match="no timezone"):
         step_at_or_before(dt.datetime(2024, 3, 11, 10, 30), "1Hour")
+
+
+# 5-minute bars
+
+
+def test_steps_shorter_than_30_minutes_use_5_minute_bars():
+    assert [bars_for_step(s) for s in ("5Min", "10Min", "15Min", "30Min", "1Hour")] == [
+        "5Min", "5Min", "5Min", "30Min", "30Min",
+    ]
+    regular, early = session(dt.date(2024, 3, 13)), session(dt.date(2024, 11, 29))
+    assert len(session_steps(regular, "5Min")) == 78 and len(session_steps(regular, "15Min")) == 26
+    # The early close cuts the day at 13:00: 42 five-minute steps, the last one 12:55-13:00.
+    steps = session_steps(early, "5Min")
+    assert len(steps) == 42 and ny_times(steps[-1:]) == [("12:55", "13:00")]
+
+
+def test_aggregate_5_minute_bars_into_15_minute_steps():
+    day = "2024-03-13"
+    raw = bars(day, ["09:30", "09:35", "09:40", "09:45", "15:55"], close=[101.0, 102.0, 103.0, 104.0, 105.0])
+    steps = aggregate_steps(regular_hours(raw, "5Min"), "15Min", "5Min")
+    assert list(steps["step"]) == [0, 1, 25]
+    first = steps.iloc[0]
+    assert first["close"] == 103.0 and first["end"] == ny(day, "09:45")
+    assert first["last_bar_end"] == ny(day, "09:45")
+    second = steps.iloc[1]
+    assert second["close"] == 104.0 and second["last_bar_end"] == ny(day, "09:50")  # its only bar is 9:45-9:50
+    assert steps.iloc[2]["end"] == ny(day, "16:00")
+    # 5-minute steps keep every bar; 30-minute steps can be built from them too.
+    assert list(aggregate_steps(regular_hours(raw, "5Min"), "5Min", "5Min")["close"]) == list(raw["close"])
+    assert list(aggregate_steps(regular_hours(raw, "5Min"), "30Min", "5Min")["close"]) == [104.0, 105.0]
+
+
+def test_5_minute_bars_are_checked_and_cut_at_the_close():
+    with pytest.raises(ValueError, match="5-minute boundary"):
+        regular_hours(bars("2024-03-13", ["09:32"]), "5Min")
+    kept = regular_hours(bars("2024-11-29", ["12:50", "12:55", "13:00"]), "5Min")  # early close at 13:00
+    assert list(kept["timestamp"]) == [ny("2024-11-29", "12:50"), ny("2024-11-29", "12:55")]
+    with pytest.raises(ValueError, match="5Min steps can't be built from 30Min bars"):
+        aggregate_steps(regular_hours(bars("2024-03-13", ["09:30"])), "5Min")

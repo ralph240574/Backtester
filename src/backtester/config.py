@@ -58,7 +58,8 @@ class UniverseSettings(_Section):
 
 
 class SessionSettings(_Section):
-    step: Literal["30Min", "1Hour"] = "1Hour"
+    #: 30Min and 1Hour steps use the cache's 30-minute bars; 5Min, 10Min and 15Min its 5-minute bars.
+    step: Literal["5Min", "10Min", "15Min", "30Min", "1Hour"] = "1Hour"
 
 
 class PricingSettings(_Section):

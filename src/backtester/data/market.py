@@ -4,9 +4,12 @@ Everything is asked for "as of" a timestamp, which snaps back to the latest step
 that had ended by then. Only bars of that step's session that had closed by the
 step's end are visible.
 
+Steps that are a multiple of 30 minutes are built from the cache's 30-minute
+bars, shorter steps (5, 10, 15 minutes) from its 5-minute bars.
+
 Implied volatility is solved once per option step bar: the bar's close against
-the underlying's close in the same 30-minute bar as the option's last trade, with
-time to expiry from that bar's end. A chain then prices greeks at its own time,
+the underlying's close in the same intraday bar (30- or 5-minute) as the option's
+last trade, with time to expiry from that bar's end. A chain then prices greeks at its own time,
 with the underlying's price then, using each contract's IV from its latest bar.
 IV and greeks are NaN when that bar's last trade is older than
 `pricing.max_trade_age_minutes`, so a chain only shows greeks for contracts that
@@ -26,16 +29,17 @@ import pandas as pd
 from backtester.chain import Chain
 from backtester.config import Config
 from backtester.data.cache import Cache, MonthEntry
-from backtester.data.download import INTRADAY, fingerprint
+from backtester.data.download import fingerprint
 from backtester.data.frames import BAR_SCHEMA, empty_frame
 from backtester.pricing import MINUTES_PER_YEAR, SECONDS_PER_YEAR, BlackScholesMerton, Pricer
 from backtester.rates import RateCurve
 from backtester.sessions import (
-    BAR,
+    BAR_SIZES,
     UTC,
     Session,
     Step,
     aggregate_steps,
+    bars_for_step,
     regular_hours,
     session,
     session_close,
@@ -46,8 +50,6 @@ from backtester.sessions import (
 
 log = logging.getLogger(__name__)
 
-OPTION_DATASET = f"option_bars_{INTRADAY}"
-STOCK_DATASET = f"stock_bars_{INTRADAY}"
 DAILY_STOCK_DATASET = "stock_bars_1Day"
 
 CHAIN_COLUMNS = [
@@ -95,6 +97,11 @@ class MarketData:
         self.cache = cache
         self.config = config
         self.step = config.session.step
+        #: The cached intraday bars the steps are built from: "30Min" or "5Min".
+        self.bars = bars_for_step(self.step)
+        self._bar = BAR_SIZES[self.bars]
+        self._option_dataset = f"option_bars_{self.bars}"
+        self._stock_dataset = f"stock_bars_{self.bars}"
         p = config.pricing
         self.min_tte_years = p.min_time_to_expiry_minutes / MINUTES_PER_YEAR
         self.max_trade_age = pd.Timedelta(minutes=p.max_trade_age_minutes)
@@ -109,7 +116,7 @@ class MarketData:
         self._months: OrderedDict[tuple[str, str, str], dict[dt.date, pd.DataFrame]] = OrderedDict()
         self._contracts: dict[str, pd.DataFrame] = {}
         self._daily: dict[tuple[str, str, str], dict[dt.date, float]] = {}
-        self._manifests: dict[str, dict[str, MonthEntry]] = {}
+        self._manifests: dict[tuple[str, str], dict[str, MonthEntry]] = {}
         self._warned_months: set[tuple[str, str]] = set()
 
     # Calendar
@@ -187,11 +194,11 @@ class MarketData:
 
         One row per contract that traded in the session by then, from its latest
         step bar: prices, volume and trade count are that bar's. `last_bar_end`
-        is the end of the bar's last 30-minute interval with trades and `age` is
+        is the end of the bar's last intraday interval with trades and `age` is
         the time from then to the chain's step end. `underlying`, `tte` and the
         greeks are at the step end. `note` says why IV or greeks are missing; see
         NOTES. `attrs` holds as_of, step_start, session, step, underlying_price,
-        rate and dividend_yield. A Chain is a DataFrame with helpers for picking
+        rate, dividend_yield and bars (the intraday bar size the steps came from). A Chain is a DataFrame with helpers for picking
         contracts; see backtester.chain.
         """
         step = self.step_at(timestamp)
@@ -254,6 +261,7 @@ class MarketData:
             underlying_price=spot,
             rate=rate,
             dividend_yield=div_yield,
+            bars=self.bars,
         )
         return chain
 
@@ -267,30 +275,43 @@ class MarketData:
             return cached
         self._check_cached(key[0], day)
         sess = session(day)
-        und30 = self._month_bars(key[0], STOCK_DATASET, day).get(day, _empty_bars())
-        opt30 = self._month_bars(key[0], OPTION_DATASET, day).get(day, _empty_bars())
+        und = self._month_bars(key[0], self._stock_dataset, day).get(day, _empty_bars())
+        opt = self._month_bars(key[0], self._option_dataset, day).get(day, _empty_bars())
         loaded = _Day(
             session=sess,
             steps=session_steps(sess, self.step),
-            underlying=aggregate_steps(und30, self.step),
-            options=self._prepare_options(key[0], sess, opt30, und30),
+            underlying=aggregate_steps(und, self.step, self.bars),
+            options=self._prepare_options(key[0], sess, opt, und),
         )
         self._days[key] = loaded
         while len(self._days) > self._cached_days:
             self._days.popitem(last=False)
         return loaded
 
+    def _manifest(self, underlying: str, bars: str) -> dict[str, MonthEntry]:
+        key = (underlying, bars)
+        if key not in self._manifests:
+            self._manifests[key] = self.cache.load_manifest(underlying, bars)
+        return self._manifests[key]
+
     def _check_cached(self, underlying: str, day: dt.date) -> None:
-        manifest = self._manifests.get(underlying)
-        if manifest is None:
-            manifest = self._manifests[underlying] = self.cache.load_manifest(underlying)
         month = f"{day:%Y-%m}"
-        entry = manifest.get(month)
+        entry = self._manifest(underlying, "30Min").get(month)
         if entry is None or not entry.covered_from <= day <= entry.covered_through:
             raise DataNotCachedError(
                 f"No cached {underlying} data for {day}. Download it first, e.g.: "
                 f"python -m backtester download -u {underlying} --start {day:%Y-%m}-01 --end {day}"
+                + (" --bars 5Min" if self.bars == "5Min" else "")
             )
+        if self.bars == "5Min":
+            fine = self._manifest(underlying, "5Min").get(month)
+            if fine is None or fine.fingerprint != entry.fingerprint or not fine.covered_from <= day <= fine.covered_through:
+                raise DataNotCachedError(
+                    f"{self.step} steps need 5-minute bars, and {underlying} has none cached for {day}"
+                    + (" that match its 30-minute download" if fine is not None else "")
+                    + f". Download them, e.g.: python -m backtester download -u {underlying} "
+                    f"--start {day:%Y-%m}-01 --end {day} --bars 5Min"
+                )
         if entry.fingerprint != self._fingerprint and (underlying, month) not in self._warned_months:
             self._warned_months.add((underlying, month))
             log.warning(
@@ -300,7 +321,7 @@ class MarketData:
             )
 
     def _month_bars(self, underlying: str, dataset: str, day: dt.date) -> dict[dt.date, pd.DataFrame]:
-        """Regular-hours 30-minute bars for the day's month, split by date."""
+        """Regular-hours intraday bars (30- or 5-minute, per `self.bars`) for the day's month, split by date."""
         month = f"{day:%Y-%m}"
         key = (underlying, dataset, month)
         cached = self._months.get(key)
@@ -309,7 +330,7 @@ class MarketData:
             return cached
         first = dt.date(day.year, day.month, 1)
         last = (pd.Timestamp(first) + pd.offsets.MonthEnd(0)).date()
-        bars = regular_hours(self.cache.read(underlying, dataset, first, last))
+        bars = regular_hours(self.cache.read(underlying, dataset, first, last), self.bars)
         by_day = {d: g.reset_index(drop=True) for d, g in bars.groupby("date", sort=False)}
         self._months[key] = by_day
         while len(self._months) > 2 * self._cached_months:
@@ -327,9 +348,9 @@ class MarketData:
         return table
 
     def _prepare_options(
-        self, underlying: str, sess: Session, bars30: pd.DataFrame, und30: pd.DataFrame
+        self, underlying: str, sess: Session, bars: pd.DataFrame, und: pd.DataFrame
     ) -> pd.DataFrame:
-        steps = aggregate_steps(bars30, self.step)
+        steps = aggregate_steps(bars, self.step, self.bars)
         contracts = self._contract_table(underlying)
         # get_indexer, not isin: isin on Arrow-backed strings against ~200k contracts takes ~0.5 s.
         rows = contracts.index.get_indexer(steps["symbol"])
@@ -360,8 +381,8 @@ class MarketData:
         steps["dte"] = dte[codes] if len(expirations) else np.zeros(0, dtype="int64")
         steps["expiry_close"] = closes.take(codes) if len(expirations) else pd.DatetimeIndex([], tz=UTC)
 
-        # The underlying's price at each bar's last trade: its close in the same 30-minute bar.
-        steps["pair_spot"] = _price_at(und30, steps["last_bar_end"])
+        # The underlying's price at each bar's last trade: its close in the same intraday bar.
+        steps["pair_spot"] = _price_at(und, steps["last_bar_end"], self._bar)
         tte = ((steps["expiry_close"] - steps["last_bar_end"]).dt.total_seconds() / SECONDS_PER_YEAR).to_numpy()
         is_call = (steps["type"] == "call").to_numpy()
         price = steps["close"].to_numpy()
@@ -391,14 +412,14 @@ class MarketData:
         return float(bars["close"].iloc[-1])
 
 
-def _price_at(und30: pd.DataFrame, times: pd.Series) -> np.ndarray:
-    """The underlying's close of the latest 30-minute bar ending at or before each time."""
-    if und30.empty or times.empty:
+def _price_at(und: pd.DataFrame, times: pd.Series, bar: pd.Timedelta) -> np.ndarray:
+    """The underlying's close of the latest intraday bar ending at or before each time."""
+    if und.empty or times.empty:
         return np.full(len(times), np.nan)
-    ends = (und30["timestamp"] + BAR).to_numpy()
+    ends = (und["timestamp"] + bar).to_numpy()
     order = np.argsort(ends, kind="stable")
     ends = ends[order]
-    closes = und30["close"].to_numpy()[order]
+    closes = und["close"].to_numpy()[order]
     idx = np.searchsorted(ends, times.dt.tz_convert(UTC).to_numpy(), side="right") - 1
     out = np.where(idx >= 0, closes[np.clip(idx, 0, None)], np.nan)
     return out.astype(float)

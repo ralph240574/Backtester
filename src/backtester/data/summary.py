@@ -36,6 +36,8 @@ class CacheSummary:
     #: "10-for-1 on 2024-06-10" for each cached split.
     splits: list[str] = field(default_factory=list)
     split_coverage: ExDateCoverage | None = None
+    #: Months that also have 5-minute bars, for the 30-minute download they were built on.
+    months_5min: dict[str, MonthEntry] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
@@ -70,18 +72,23 @@ def summarize(cache: Cache, underlying: str) -> CacheSummary:
     contracts = cache.contracts(underlying)
     dividends = cache.dividends(underlying)
     splits = cache.splits(underlying)
+    months = cache.load_manifest(underlying)
     return CacheSummary(
         underlying=underlying,
         folder=cache.underlying_dir(underlying),
         datasets=datasets,
         contracts=len(contracts),
         contracts_expired=int((contracts["status"] == "inactive").sum()),
-        months=cache.load_manifest(underlying),
+        months=months,
         dividends=len(dividends),
         dividend_total=float(dividends["amount"].sum()),
         dividend_coverage=cache.dividend_coverage(underlying),
         splits=[f"{r.new_rate:g}-for-{r.old_rate:g} on {r.ex_date}" for r in splits.itertuples()],
         split_coverage=cache.split_coverage(underlying),
+        months_5min={
+            month: entry for month, entry in cache.load_manifest(underlying, "5Min").items()
+            if month in months and months[month].fingerprint == entry.fingerprint
+        },
     )
 
 
@@ -127,6 +134,14 @@ def format_report(report: DownloadReport) -> str:
                 f"in {human_duration(stats['seconds'])}, "
                 f"{int(stats['bars_option_30Min']):,} 30-minute option bars"
             )
+        if result.fine_skipped:
+            lines.append(f"  {span.month}  5-minute bars already cached")
+        elif result.fine_skipped is False:
+            stats = result.fine_stats
+            lines.append(
+                f"  {span.month}  5-minute bars: {int(stats['requests']):,} requests "
+                f"in {human_duration(stats['seconds'])}, {int(stats['bars_option_5Min']):,} 5-minute option bars"
+            )
     return "\n".join(lines)
 
 
@@ -136,7 +151,8 @@ def format_summary(summary: CacheSummary, estimate: Estimate | None) -> str:
     lines = [f"Cache for {summary.underlying} in {summary.folder}", ""]
     lines.append(f"  {'Dataset':<20}{'Months':>8}{'Rows':>14}{'Size':>12}")
     for d in summary.datasets:
-        lines.append(f"  {d.name:<20}{len(d.months):>8}{d.rows:>14,}{human_bytes(d.bytes):>12}")
+        if d.months or not d.name.endswith("_5Min"):
+            lines.append(f"  {d.name:<20}{len(d.months):>8}{d.rows:>14,}{human_bytes(d.bytes):>12}")
     active = summary.contracts - summary.contracts_expired
     lines.append("")
     lines.append(f"  Contracts: {summary.contracts:,} ({active:,} active, {summary.contracts_expired:,} expired)")
@@ -158,14 +174,23 @@ def format_summary(summary: CacheSummary, estimate: Estimate | None) -> str:
 
     if summary.months:
         lines.append("")
-        lines.append(f"  {'Month':<9}{'Covered':<26}{'Requests':>10}{'Time':>10}{'30-min bars':>14}")
+        fine = summary.months_5min
+        header = f"  {'Month':<9}{'Covered':<26}{'Requests':>10}{'Time':>10}{'30-min bars':>14}"
+        lines.append(header + (f"{'5-min bars':>14}" if fine else ""))
         for month, entry in sorted(summary.months.items()):
             stats = entry.stats
             covered = f"{entry.covered_from} to {entry.covered_through}"
-            lines.append(
+            row = (
                 f"  {month:<9}{covered:<26}{int(stats.get('requests', 0)):>10,}"
                 f"{human_duration(stats.get('seconds', 0)):>10}{int(stats.get('bars_option_30Min', 0)):>14,}"
             )
+            if fine:
+                five = fine.get(month)
+                row += f"{int(five.stats.get('bars_option_5Min', 0)):>14,}" if five else f"{'-':>14}"
+            lines.append(row)
+        if fine:
+            lines.append(f"  5-minute bars: {len(fine)} of {len(summary.months)} months "
+                         "(download --bars 5Min adds them; '-' has none)")
 
     if estimate is not None and estimate.sample_trading_days >= estimate.trading_days:
         lines.append("")

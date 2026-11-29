@@ -141,6 +141,30 @@ def test_zero_dte_condor_trades_each_day_and_is_flat_by_the_close(cache_dir):
     assert result.portfolio.shares("SPY") == 0
 
 
+def test_zero_dte_condor_at_five_minute_steps(tmp_path):
+    root = tmp_path / "cache"
+    build_market_cache(root, Config.model_validate({"data": {"cache_dir": str(root)}}), contracts=wide_contracts(),
+                       five_minute=True)
+    path = tmp_path / "c.yaml"
+    path.write_text(f"data:\n  cache_dir: {root}\n")
+    args = ["run", str(STRATEGIES / "zero_dte_condor.py"), "--start", "2024-03-08", "--end", "2024-03-11",
+            "--step", "5Min", "-c", str(path), "--out", str(tmp_path / "results")]
+    out = CliRunner().invoke(app, args)
+    assert out.exit_code == 0, out.output
+    assert "5Min steps" in out.output
+    (folder,) = (tmp_path / "results").iterdir()
+    info = json.loads((folder / "run.json").read_text())
+    assert info["command"].endswith(f"--step 5Min -c {path}") and info["data"]["bars"] == "5Min"
+    assert list(info["data"]["months_5Min"]) == ["2024-03"]
+    trades = pd.read_csv(folder / "trades.csv")
+    assert len(trades) == 2 and set(trades["exit_reason"]) == {"stop_loss"}
+    # Opened at 10:30 and checked every 5 minutes, so the stops trigger between hourly steps (:30).
+    opened = pd.to_datetime(trades["opened_at"], utc=True).dt.tz_convert(NY)
+    closed = pd.to_datetime(trades["closed_at"], utc=True).dt.tz_convert(NY)
+    assert list(opened.dt.strftime("%H:%M")) == ["10:30", "10:30"]
+    assert list(closed.dt.strftime("%H:%M")) == ["11:40", "11:40"]
+
+
 # The command
 
 

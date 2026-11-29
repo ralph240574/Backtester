@@ -28,7 +28,9 @@ universe:
   standard_only: true
 
 session:
-  # Decision step: "1Hour" (9:30, 10:30, ... 15:30-16:00) or "30Min".
+  # Decision step: "1Hour" (9:30, 10:30, ... 15:30-16:00), "30Min", or "15Min",
+  # "10Min", "5Min". The last three are built from 5-minute bars, which only months
+  # downloaded with --bars 5Min have; 30Min and 1Hour use the 30-minute bars.
   # Steps start at the open; the last one is cut short at the close (13:00 on early closes).
   step: 1Hour
 

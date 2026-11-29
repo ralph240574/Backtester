@@ -170,3 +170,61 @@ def test_chain_command(tmp_path, config):
 
     missing = CliRunner().invoke(app, ["chain", "--at", "2024-03-18 12:00", "-c", str(path)])
     assert missing.exit_code == 1 and "No cached SPY data" in missing.output
+
+
+# 5-minute steps
+
+
+def five_minute_config(tmp_path) -> Config:
+    return Config(data=DataSettings(cache_dir=tmp_path / "cache"), session=SessionSettings(step="5Min"))
+
+
+def test_five_minute_steps_read_five_minute_bars(tmp_path):
+    config = five_minute_config(tmp_path)
+    market = MarketData(build_market_cache(config.data.cache_dir, config, five_minute=True), config)
+    assert market.bars == "5Min" and len(market.steps(dt.date(2024, 3, 11))) == 78
+    chain = market.get_chain("SPY", ny(MONDAY, "12:07"))
+    assert chain.attrs["as_of"] == ny(MONDAY, "12:05").tz_convert(UTC) and chain.attrs["bars"] == "5Min"
+    # The underlying's 12:00-12:05 bar closes at 500 + 150/30.
+    assert chain.attrs["underlying_price"] == pytest.approx(505.0)
+    fresh = chain[chain["note"] == ""]
+    assert len(fresh) == 3 and (fresh["last_bar_end"] == ny(MONDAY, "12:05").tz_convert(UTC)).all()
+    np.testing.assert_allclose(fresh["iv"], VOL, atol=1e-8)
+    # P490 traded only in the first 5-minute bar, 2.5 hours earlier: stale.
+    stale = chain.set_index("symbol").loc["SPY240419P00490000"]
+    assert stale["note"] == "stale" and stale["last_bar_end"] == ny(MONDAY, "09:35").tz_convert(UTC)
+
+
+def test_changing_later_five_minute_bars_does_not_change_the_chain(tmp_path):
+    """The look-ahead check at 5-minute steps."""
+    config = five_minute_config(tmp_path)
+    as_of = ny(MONDAY, "12:05").tz_convert(UTC)
+    expected = MarketData(build_market_cache(tmp_path / "a", config, five_minute=True), config).get_chain("SPY", as_of)
+
+    def rewrite_future(options, stock):
+        options, stock = options.copy(), stock.copy()
+        bar = pd.Timedelta(minutes=5) if (options["timestamp"].dt.minute % 30 != 0).any() else pd.Timedelta(minutes=30)
+        options.loc[options["timestamp"] + bar > as_of, ["open", "high", "low", "close", "vwap"]] *= 3
+        stock.loc[stock["timestamp"] + bar > as_of, ["open", "high", "low", "close", "vwap"]] += 40
+        return options, stock
+
+    changed = MarketData(build_market_cache(tmp_path / "b", config, mutate=rewrite_future, five_minute=True), config)
+    actual = changed.get_chain("SPY", as_of)
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+def test_five_minute_steps_need_five_minute_bars(tmp_path):
+    config = five_minute_config(tmp_path)
+    market = MarketData(build_market_cache(config.data.cache_dir, config), config)  # 30-minute bars only
+    with pytest.raises(DataNotCachedError, match=r"5Min steps need 5-minute bars.*--bars 5Min"):
+        market.get_chain("SPY", ny(MONDAY, "12:05"))
+
+
+def test_chain_command_with_five_minute_steps(tmp_path, config):
+    build_market_cache(config.data.cache_dir, config, five_minute=True)
+    path = tmp_path / "c.yaml"
+    path.write_text(f"data:\n  cache_dir: {config.data.cache_dir}\n")
+    result = CliRunner().invoke(app, ["chain", "--at", f"{MONDAY} 12:05", "--step", "5Min", "--dte", "39", "-c", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "SPY chain as of 2024-03-11 12:05 ET (end of step 31 of 78), underlying 505.00" in result.output
+    assert "'last' is when the last 5-minute bar with trades ended" in result.output

@@ -36,7 +36,7 @@ from backtester.splits import Splits
 from backtester.engine import BacktestResult, Strategy
 from backtester.metrics import Metrics, daily_returns, drawdowns, end_of_day
 from backtester.report import render_report
-from backtester.sessions import NY
+from backtester.sessions import NY, bars_for_step
 
 TIME_COLUMNS = ("opened_at", "closed_at", "time", "submitted_at", "filled_at")
 PACKAGES = ("backtester", "pandas", "numpy", "pyarrow", "scipy", "plotly", "exchange-calendars", "pydantic")
@@ -168,7 +168,8 @@ def run_info(
 
 
 def data_summary(config: Config, underlying: str, first: dt.date, last: dt.date) -> dict[str, Any]:
-    """The cached months, contracts and dividends a run over `first`..`last` read."""
+    """The cached months (and the intraday bar size), contracts, dividends and splits
+    a run over `first`..`last` read."""
     cache = Cache(config.data.cache_dir)
     manifest = cache.load_manifest(underlying)
     lo, hi = f"{first:%Y-%m}", f"{last:%Y-%m}"
@@ -193,6 +194,15 @@ def data_summary(config: Config, underlying: str, first: dt.date, last: dt.date)
         modified = dt.datetime.fromtimestamp(contracts.stat().st_mtime, dt.timezone.utc)
         summary["contracts"] = {"rows": pq.ParquetFile(contracts).metadata.num_rows,
                                 "modified": modified.isoformat(timespec="seconds")}
+    bars = bars_for_step(config.session.step)
+    summary["bars"] = bars
+    if bars != "30Min":
+        summary[f"months_{bars}"] = {
+            month: {"covered_from": str(e.covered_from), "covered_through": str(e.covered_through),
+                    "fingerprint": e.fingerprint, "completed_at": e.completed_at}
+            for month, e in sorted(cache.load_manifest(underlying, bars).items())
+            if lo <= month <= hi
+        }
     summary["dividends"] = _dividend_summary(config, cache, underlying, first, last)
     summary["splits"] = _split_summary(cache, underlying, first, last)
     return summary

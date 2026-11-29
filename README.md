@@ -37,6 +37,24 @@ settings are skipped, so an interrupted download resumes where it stopped.
 `--force` downloads them again. The underlying's cash dividends and stock
 splits for the whole range are fetched too, unless they're already cached.
 
+### 5-minute bars
+
+```bash
+uv run python -m backtester download --underlying SPY --start 2024-02-01 --end 2026-11-28 --bars 5Min
+```
+
+`--bars 5Min` adds 5-minute stock and option bars to each month, for the steps
+shorter than 30 minutes (see [Steps](#steps)). It reuses the month's contracts,
+daily bars and choice of contract-days, so for a month that's already cached it
+only fetches the underlying's 5-minute bars and pass 2 again at 5 minutes; a month
+that isn't cached gets its normal download first. There are about three times as
+many 5-minute bars as 30-minute ones (contracts don't trade in every 5 minutes).
+For the full range (Feb 2024 to Nov 2026), SPY took 10,837 requests, 57 minutes
+and 536 MB (41 million option bars, 2.9 times the 30-minute count), and NVDA 4,690
+requests, 26 minutes and 236 MB (17 million, 3.6 times). If a month is downloaded again with
+different settings, its 5-minute bars no longer match it and count as missing
+until `--bars 5Min` runs again.
+
 To see the cache without downloading anything:
 
 ```bash
@@ -54,11 +72,14 @@ For each month:
 3. **Pass 1:** daily bars for every one of those contracts while it's inside the DTE window.
 4. **Pass 2:** 30-minute bars, only for contracts that traded on a day when their
    strike was inside the band around that day's underlying range.
+5. With `--bars 5Min`, the underlying's 5-minute bars and pass 2 again at 5 minutes.
 
 Cash dividends (ex-date and amount per share) and stock splits (ex-date and
 ratio) come from Alpaca's corporate-actions endpoint, one request for the whole range.
 
-Bars are stored as Parquet, one file per dataset per month; contracts,
+Bars are stored as Parquet, one file per dataset per month (`stock_bars_1Day`,
+`stock_bars_30Min`, `option_bars_1Day`, `option_bars_30Min`, and with `--bars 5Min`
+`stock_bars_5Min` and `option_bars_5Min`); contracts,
 dividends and splits have one file each. Timestamps are UTC
 and mark the start of each bar (Alpaca's convention); `date` is the New York
 date. The raw cache keeps extended-hours bars; they're filtered out when the
@@ -73,15 +94,27 @@ uv run python -m backtester chain --underlying SPY --at "2026-10-15 10:30" --dte
 This prints calls and puts side by side for the expiration nearest 30 days out,
 as of the latest step that had ended by the given New York time. It reads the
 cache only. `--expiration YYYY-MM-DD` picks an expiration, `--strikes N` how many
-strikes to show on each side of the money.
+strikes to show on each side of the money, `--step` the step size (`--step 5Min`
+for the chain as of the latest 5-minute step).
 
 ### Steps
 
 A backtest moves in steps that start at the 9:30 open: with the default 1-hour
 step, 9:30, 10:30, ..., 14:30 and a last half-hour step 15:30-16:00. On early-close
-days the last step ends at 13:00. Set `session.step: 30Min` for 13 half-hour steps.
-Steps are built from the cached 30-minute bars after dropping every bar outside
-9:30-16:00 New York time (or before the early close).
+days the last step ends at 13:00. `session.step` (or `--step` on `run` and `chain`)
+picks the size: `1Hour` (7 steps a day), `30Min` (13), `15Min` (26), `10Min` (39)
+or `5Min` (78). `1Hour` and `30Min` steps are built from the cached 30-minute bars;
+`15Min`, `10Min` and `5Min` from the 5-minute bars, which only months downloaded
+with `--bars 5Min` have. Bars outside 9:30-16:00 New York time (or after an early
+close) are dropped first. Shorter steps run more slowly: a backtest at 5-minute
+steps does 11 times as many steps as at 1-hour ones, and the 0DTE condor over five
+months of SPY took 52 seconds of CPU at 5 minutes against 12 at 1 hour.
+
+Short steps also make fills stricter. Option bars come only from trades, and every
+leg of an order needs a bar in its fill step, so a far wing that didn't trade in a
+particular 5 minutes gets the whole order rejected. The order is tried again at
+the next step. In that condor run, 35 closing orders were rejected for that reason
+and one condor rode to expiration.
 
 ### What a chain contains
 
@@ -110,7 +143,8 @@ dividend_yield.
 How IV and greeks are computed:
 
 - IV is solved (Black-Scholes-Merton, Brent's method) from each bar's close and
-  the underlying's close in the same 30-minute bar as the option's last trade,
+  the underlying's close in the same bar (30-minute, or 5-minute for shorter
+  steps) as the option's last trade,
   with time to expiry from that bar's end.
 - Greeks are priced at the chain's step end with that IV and the underlying's
   price then. Time to expiry runs to the close on the expiration date (16:00 New
@@ -145,6 +179,7 @@ at model prices. Options:
 - `--verbose` logs each rejection, exit, settlement and skipped entry.
 - `--out DIR` writes the results folder under `DIR` instead of `results/`
   (`report.output_dir`); `--no-save` only prints the summary.
+- `--step 5Min` (or `10Min`, `15Min`, `30Min`, `1Hour`) overrides `session.step`.
 - `-s NAME` picks the class when a file defines several; `-c` another config.
 
 ### Example strategies

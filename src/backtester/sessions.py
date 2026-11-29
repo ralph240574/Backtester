@@ -1,10 +1,12 @@
 """NYSE trading calendar, session steps and New York time helpers.
 
 Alpaca stamps every bar with the UTC start of its interval and builds 30-minute
-bars on clock boundaries (9:30, 10:00, ...). A session's steps start at the
-open and are `step` long; the last one is cut short at the close, so a regular
-day with 1-hour steps runs 9:30, 10:30, ..., 15:30-16:00 and an early close
-ends at 13:00. A step is only known once it has ended.
+and 5-minute bars on clock boundaries (9:30, 9:35, ...). A session's steps start
+at the open and are `step` long; the last one is cut short at the close, so a
+regular day with 1-hour steps runs 9:30, 10:30, ..., 15:30-16:00 and an early
+close ends at 13:00. Steps that are a multiple of 30 minutes are built from the
+cache's 30-minute bars, shorter ones from its 5-minute bars (bars_for_step). A
+step is only known once it has ended.
 """
 
 from __future__ import annotations
@@ -22,10 +24,19 @@ import pandas as pd
 NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
-StepSize = Literal["30Min", "1Hour"]
-STEP_SIZES: dict[str, pd.Timedelta] = {"30Min": pd.Timedelta(minutes=30), "1Hour": pd.Timedelta(hours=1)}
-#: Size of the intraday bars in the cache. Steps are built from these.
-BAR = pd.Timedelta(minutes=30)
+StepSize = Literal["5Min", "10Min", "15Min", "30Min", "1Hour"]
+STEP_SIZES: dict[str, pd.Timedelta] = {
+    "5Min": pd.Timedelta(minutes=5),
+    "10Min": pd.Timedelta(minutes=10),
+    "15Min": pd.Timedelta(minutes=15),
+    "30Min": pd.Timedelta(minutes=30),
+    "1Hour": pd.Timedelta(hours=1),
+}
+#: Sizes of the intraday bars the cache can hold. Steps are built from these.
+BarSize = Literal["5Min", "30Min"]
+BAR_SIZES: dict[str, pd.Timedelta] = {"5Min": pd.Timedelta(minutes=5), "30Min": pd.Timedelta(minutes=30)}
+#: The cache's standard intraday bars, downloaded for every month.
+BAR = BAR_SIZES["30Min"]
 REGULAR_CLOSE = dt.time(16, 0)
 
 
@@ -173,6 +184,19 @@ def to_utc(ts: pd.Timestamp | dt.datetime) -> pd.Timestamp:
     return ts.tz_convert(UTC)
 
 
+def bars_for_step(step: StepSize) -> BarSize:
+    """The cached bars a step is built from: 30-minute bars for steps that are a
+    multiple of 30 minutes (so existing runs read what they always did), else 5-minute."""
+    return "30Min" if _step_size(step) % BAR_SIZES["30Min"] == pd.Timedelta(0) else "5Min"
+
+
+def _bar_size(bar: str) -> pd.Timedelta:
+    try:
+        return BAR_SIZES[bar]
+    except KeyError:
+        raise ValueError(f"Unknown bar size {bar!r}; expected one of {sorted(BAR_SIZES)}") from None
+
+
 def _step_size(step: str) -> pd.Timedelta:
     try:
         return STEP_SIZES[step]
@@ -196,20 +220,22 @@ def _session_bounds(dates: pd.Series) -> tuple[pd.Series, pd.Series]:
     return pd.Series(open_, index=dates.index), pd.Series(close, index=dates.index)
 
 
-def regular_hours(bars: pd.DataFrame) -> pd.DataFrame:
-    """Keep only 30-minute bars that lie inside their session: drops pre-market,
+def regular_hours(bars: pd.DataFrame, bar: BarSize = "30Min") -> pd.DataFrame:
+    """Keep only `bar` bars that lie inside their session: drops pre-market,
     after-hours and anything after an early close. Expects the cache's bar columns."""
     if bars.empty:
         return bars.copy()
+    size = _bar_size(bar)
     ts = bars["timestamp"]
-    misaligned = (ts.dt.second != 0) | (ts.dt.minute % 30 != 0)
+    minutes = int(size / pd.Timedelta(minutes=1))
+    misaligned = (ts.dt.second != 0) | (ts.dt.minute % minutes != 0)
     if misaligned.any():
         raise ValueError(
-            f"{int(misaligned.sum())} bars don't start on a :00 or :30 boundary "
-            f"(first: {ts[misaligned].iloc[0]}); expected 30-minute bars."
+            f"{int(misaligned.sum())} bars don't start on a {minutes}-minute boundary "
+            f"(first: {ts[misaligned].iloc[0]}); expected {bar} bars."
         )
     open_, close = _session_bounds(bars["date"])
-    keep = (ts >= open_) & (ts + BAR <= close)
+    keep = (ts >= open_) & (ts + size <= close)
     return bars[keep.to_numpy()].reset_index(drop=True)
 
 
@@ -219,21 +245,23 @@ STEP_BAR_COLUMNS = [
 ]
 
 
-def aggregate_steps(bars: pd.DataFrame, step: StepSize) -> pd.DataFrame:
-    """Combine regular-hours 30-minute bars into session steps.
+def aggregate_steps(bars: pd.DataFrame, step: StepSize, bar: BarSize = "30Min") -> pd.DataFrame:
+    """Combine regular-hours `bar` bars into session steps.
 
     One row per symbol and step that had trades: open of the first bar, high and
     low over the step, close of the last bar, summed volume and trade count, and
-    volume-weighted VWAP. `last_bar_end` is the end of the last 30-minute bar with
-    trades, so the close is a trade from before that time. Rows are sorted by
-    step end, then symbol.
+    volume-weighted VWAP. `last_bar_end` is the end of the last bar with trades,
+    so the close is a trade from before that time. Rows are sorted by step end,
+    then symbol. The step must be a whole number of bars.
     """
-    size = _step_size(step)
+    size, bar_size = _step_size(step), _bar_size(bar)
+    if size % bar_size != pd.Timedelta(0):
+        raise ValueError(f"{step} steps can't be built from {bar} bars.")
     if bars.empty:
         return pd.DataFrame({c: pd.Series(dtype=_STEP_DTYPES.get(c, "float64")) for c in STEP_BAR_COLUMNS})
     open_, close = _session_bounds(bars["date"])
     ts = bars["timestamp"]
-    if ((ts < open_) | (ts + BAR > close)).any():
+    if ((ts < open_) | (ts + bar_size > close)).any():
         raise ValueError("aggregate_steps needs regular-hours bars; filter with regular_hours() first.")
     index = ((ts - open_) // size).astype("int64")
     start = open_ + index * size
@@ -271,7 +299,7 @@ def aggregate_steps(bars: pd.DataFrame, step: StepSize) -> pd.DataFrame:
     )
     out = out.reset_index()
     out["vwap"] = np.where(out["volume"] > 0, out["pv"] / out["volume"].where(out["volume"] > 0), np.nan)
-    out["last_bar_end"] = out["last_bar_end"] + BAR
+    out["last_bar_end"] = out["last_bar_end"] + bar_size
     out = out.sort_values(["end", "symbol"], kind="stable").reset_index(drop=True)
     return out[STEP_BAR_COLUMNS]
 

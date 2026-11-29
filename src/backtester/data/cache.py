@@ -7,13 +7,19 @@ Layout, one folder per underlying:
         dividends.parquet              cash dividends by ex-date
         splits.parquet                 forward and reverse stock splits by ex-date
         manifest.json                  which months are complete, and with which settings,
-                                       and which ex-dates the dividends and splits cover
+                                       which months also have 5-minute bars, and which
+                                       ex-dates the dividends and splits cover
         stock_bars_1Day/2024-03.parquet
         stock_bars_30Min/2024-03.parquet
         option_bars_1Day/2024-03.parquet
         option_bars_30Min/2024-03.parquet
+        stock_bars_5Min/2024-03.parquet    only for months downloaded with --bars 5Min
+        option_bars_5Min/2024-03.parquet
 
-Bar files are partitioned by underlying and month. Expiration, strike and type
+Bar files are partitioned by underlying and month. Every downloaded month has the
+daily and 30-minute files ("months" in the manifest); 5-minute bars are an add-on
+for the same contract-days ("months_5Min"), each entry recording the fingerprint
+of the 30-minute month it was built on. Expiration, strike and type
 live in contracts.parquet and join on `symbol`: SPY lists expirations every
 weekday, so a file per expiration would mean thousands of tiny files.
 """
@@ -40,7 +46,14 @@ DATASETS: dict[str, pa.Schema] = {
     "stock_bars_30Min": BAR_SCHEMA,
     "option_bars_1Day": BAR_SCHEMA,
     "option_bars_30Min": BAR_SCHEMA,
+    "stock_bars_5Min": BAR_SCHEMA,
+    "option_bars_5Min": BAR_SCHEMA,
 }
+
+
+def manifest_section(bars: str) -> str:
+    """The manifest section listing months downloaded with `bars` intraday bars."""
+    return "months" if bars == "30Min" else f"months_{bars}"
 
 
 @dataclass
@@ -226,13 +239,15 @@ class Cache:
     def manifest_file(self, underlying: str) -> Path:
         return self.underlying_dir(underlying) / "manifest.json"
 
-    def load_manifest(self, underlying: str) -> dict[str, MonthEntry]:
-        months = self._manifest_payload(underlying).get("months", {})
+    def load_manifest(self, underlying: str, bars: str = "30Min") -> dict[str, MonthEntry]:
+        """Months downloaded with 30-minute bars (the base download), or, with
+        bars="5Min", the months that also have 5-minute bars."""
+        months = self._manifest_payload(underlying).get(manifest_section(bars), {})
         return {month: MonthEntry.from_json(entry) for month, entry in months.items()}
 
-    def save_manifest(self, underlying: str, entries: dict[str, MonthEntry]) -> None:
+    def save_manifest(self, underlying: str, entries: dict[str, MonthEntry], bars: str = "30Min") -> None:
         payload = self._manifest_payload(underlying)
-        payload["months"] = {month: entries[month].to_json() for month in sorted(entries)}
+        payload[manifest_section(bars)] = {month: entries[month].to_json() for month in sorted(entries)}
         self._write_manifest_payload(underlying, payload)
 
     def _manifest_payload(self, underlying: str) -> dict[str, Any]:
