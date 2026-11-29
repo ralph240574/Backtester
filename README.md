@@ -55,6 +55,20 @@ requests, 26 minutes and 236 MB (17 million, 3.6 times). If a month is downloade
 different settings, its 5-minute bars no longer match it and count as missing
 until `--bars 5Min` runs again.
 
+### VIX
+
+```bash
+uv run python -m backtester download-vix
+```
+
+Alpaca has no index levels, so this fetches Cboe's free daily VIX file (open,
+high, low and close since 1990, about 9,300 rows) into
+`data/cache/indexes/VIX.parquet`. It replaces the whole file, so run it again to
+bring it up to date. Strategies read the closes as `ctx.vix` (see
+[Write a strategy](#write-a-strategy)). Cboe's file also has rows for some days
+NYSE is closed, from its holiday sessions; the file keeps them and backtests
+skip them.
+
 To see the cache without downloading anything:
 
 ```bash
@@ -191,7 +205,7 @@ In [strategies/](strategies/):
 | `put_spread.py` | At 10:30, sell the 30-delta put and buy the 20-delta put nearest 45 days out. Close at half the credit or at 21 days to expiration. |
 | `covered_call.py` | Hold 100 shares and sell the 30-delta call nearest 30 days out, one per 100 shares held. At 21 days an exit rule buys it back and a new one is sold (the roll); after assignment, buy the shares back. |
 | `straddle.py` | At 10:30, buy the at-the-money call and put nearest 30 days out, and sell them at 7 days. |
-| `zero_dte_condor.py` | At 10:30, sell the 10-delta put and call expiring today with $5 wings. Close at a loss of twice the credit, or at 15:30. |
+| `zero_dte_condor.py` | At 10:30, sell the 10-delta put and call expiring today with $5 wings. Close at a loss of twice the credit, or at 15:30. With `-p max_vix=25`, skip days when VIX closed above 25 the session before. |
 
 ### Write a strategy
 
@@ -232,6 +246,13 @@ remove legs of a position, e.g. a roll) and `trade_stock`. Legs are
 shares, so `[buy("SPY", 100), sell(call)]` is a buy-write. `on_session_open` and
 `on_session_close` run on a session's first and last steps, before and after
 `on_bar`.
+
+`ctx.vix` is VIX's close on the NYSE session before the current one, and
+`ctx.vix_history(n)` the last `n` closes before it (a Series indexed by date,
+oldest first). VIX's close is set at 16:15, after the last step, so a session's
+own close is never visible. They need `download-vix`. A backtest stops with an
+error naming that command if the file is missing or ends before the session it
+needs. A strategy that never reads them doesn't need the file.
 
 ### Picking contracts
 

@@ -51,6 +51,7 @@ from backtester.pricing import SECONDS_PER_YEAR
 from backtester.sessions import NY, Session, Step, session_close, trading_days
 from backtester.splits import Split, Splits
 from backtester.symbols import occ_symbol, parse_occ
+from backtester.vix import Vix
 
 log = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ class Backtest:
         slippage: SlippageModel | None = None,
         dividends: Dividends | None = None,
         splits: Splits | None = None,
+        vix: Vix | None = None,
     ) -> None:
         self.strategy = strategy
         self.config = config
@@ -127,6 +129,8 @@ class Backtest:
         self.slippage = slippage or ConfigSlippage(config.execution.slippage)
         self.dividends = dividends if dividends is not None else self._load_dividends()
         self.splits = splits if splits is not None else Splits.from_cache(self.market.cache, self.underlying)
+        #: VIX's daily closes, read from the cache the first time a strategy asks (ctx.vix).
+        self.vix = vix
         self.portfolio = Portfolio(config.backtest.initial_cash)
         self.orders: list[Order] = []
         self.pending: list[Order] = []
@@ -183,6 +187,12 @@ class Backtest:
             self._reject(order, "the backtest ended before the order could fill")
         self.pending = []
         return self._result(sessions[0].day, sessions[-1].day)
+
+    def vix_closes(self, day: dt.date, n: int = 1) -> pd.Series:
+        """VIX's last `n` closes of sessions before `day`; see Vix.closes_before."""
+        if self.vix is None:
+            self.vix = Vix.from_cache(self.market.cache)
+        return self.vix.closes_before(day, n)
 
     def _load_dividends(self) -> Dividends:
         if self.config.backtest.dividends_csv is not None:
@@ -879,6 +889,17 @@ class Context:
         """The option chain as of this step, with helpers for picking contracts;
         see MarketData.get_chain and backtester.chain.Chain."""
         return self._engine.market.get_chain(self.underlying, self.time)
+
+    @property
+    def vix(self) -> float:
+        """VIX's close on the NYSE session before this one, from Cboe's daily file
+        (download-vix). This session's close is set at 16:15, after every step,
+        so it's never visible."""
+        return float(self._engine.vix_closes(self.session, 1).iloc[-1])
+
+    def vix_history(self, n: int) -> pd.Series:
+        """VIX's last `n` daily closes before this session, oldest first, indexed by date."""
+        return self._engine.vix_closes(self.session, n)
 
     # Portfolio
 

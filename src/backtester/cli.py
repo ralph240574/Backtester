@@ -1,4 +1,4 @@
-"""Command line: `python -m backtester download ...`, `summary`, `chain` and `run`."""
+"""Command line: `python -m backtester download ...`, `download-vix`, `summary`, `chain` and `run`."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from backtester.metrics import compute
 from backtester.results import save_run
 from backtester.run import format_run, format_trades, load_strategy_class, parse_params
 from backtester.sessions import NY
+from backtester.vix import Vix, VixDownloadError, fetch_vix
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Backtest options strategies on Alpaca data.")
 
@@ -104,6 +105,43 @@ def download(
     typer.echo("")
     cache_summary = summarize(cache, underlying)
     typer.echo(format_summary(cache_summary, estimate_full_range(cache_summary)))
+
+
+@app.command("download-vix")
+def download_vix(
+    config: ConfigOption = None,
+    verbose: Annotated[bool, typer.Option(help="Debug logging.")] = False,
+) -> None:
+    """Download VIX's daily open, high, low and close from Cboe (free, 1990 on) into the cache.
+
+    Alpaca has no index levels. Strategies read the closes as ctx.vix; run it
+    again to bring the file up to date (it replaces the whole file).
+    """
+    _setup_logging(verbose)
+    try:
+        cfg = load_config(config)
+        cache = Cache(cfg.data.cache_dir)
+        before = cache.index_values("VIX")
+        frame = fetch_vix()
+        cache.write_index("VIX", frame)
+    except (ConfigError, VixDownloadError, ValueError) as exc:
+        _fail(exc)
+    typer.echo(format_vix_download(frame, before, cache.index_file("VIX")))
+
+
+def format_vix_download(frame, before, path: Path) -> str:
+    last = frame.iloc[-1]
+    lines = [f"VIX: {len(frame):,} daily values from {frame['date'].iloc[0]} to {last['date']} "
+             f"(last close {last['close']:.2f}), from Cboe, saved to {path}."]
+    if before is not None and not before.empty:
+        added = int((frame["date"] > before["date"].max()).sum())
+        lines.append(f"The cached file went through {before['date'].max()}; {added:,} new day(s).")
+    skipped = Vix(frame).skipped_days
+    if skipped:
+        days = "day" if len(skipped) == 1 else "days"
+        lines.append(f"Backtests skip {len(skipped)} {days} NYSE was closed (Cboe's holiday sessions, most recently "
+                     f"{skipped[-1]}).")
+    return "\n".join(lines)
 
 
 @app.command()

@@ -16,6 +16,8 @@ Layout, one folder per underlying:
         stock_bars_5Min/2024-03.parquet    only for months downloaded with --bars 5Min
         option_bars_5Min/2024-03.parquet
 
+    <cache_dir>/indexes/VIX.parquet    VIX's daily values from Cboe (download-vix)
+
 Bar files are partitioned by underlying and month. Every downloaded month has the
 daily and 30-minute files ("months" in the manifest); 5-minute bars are an add-on
 for the same contract-days ("months_5Min"), each entry recording the fingerprint
@@ -37,7 +39,14 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from backtester.data.frames import BAR_SCHEMA, CONTRACT_SCHEMA, DIVIDEND_SCHEMA, SPLIT_SCHEMA, empty_frame
+from backtester.data.frames import (
+    BAR_SCHEMA,
+    CONTRACT_SCHEMA,
+    DIVIDEND_SCHEMA,
+    INDEX_SCHEMA,
+    SPLIT_SCHEMA,
+    empty_frame,
+)
 
 CACHE_SCHEMA_VERSION = 1
 
@@ -233,6 +242,25 @@ class Cache:
         payload = self._manifest_payload(underlying)
         payload["splits"] = coverage.to_json()
         self._write_manifest_payload(underlying, payload)
+
+    # Indexes (not from Alpaca)
+
+    def index_file(self, name: str) -> Path:
+        """Where an index's daily values live: indexes/VIX.parquet, beside the
+        underlyings' folders (no ticker is called INDEXES)."""
+        return self.root / "indexes" / f"{name.upper()}.parquet"
+
+    def index_values(self, name: str) -> pd.DataFrame | None:
+        """The cached daily values of index `name`, or None if it was never downloaded."""
+        path = self.index_file(name)
+        if not path.exists():
+            return None
+        return pq.read_table(path).to_pandas()
+
+    def write_index(self, name: str, frame: pd.DataFrame) -> None:
+        """Replace the cached daily values of index `name` with `frame`."""
+        table = pa.Table.from_pandas(frame, schema=INDEX_SCHEMA, preserve_index=False)
+        _write_table_atomic(table, self.index_file(name))
 
     # Manifest
 

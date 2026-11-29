@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from pathlib import Path
 
 import pandas as pd
 import pytest
 import yaml
+from fake_cboe import cboe_csv
 from market_fixture import build_market_cache, wide_contracts
 from typer.testing import CliRunner
 
@@ -23,6 +25,7 @@ from backtester.data.market import MarketData
 from backtester.engine import Backtest, BacktestResult, Strategy
 from backtester.run import load_strategy_class, parse_params
 from backtester.sessions import NY
+from backtester.vix import parse_cboe_csv
 
 STRATEGIES = Path(__file__).resolve().parents[1] / "strategies"
 FRI, MON = dt.date(2024, 3, 8), dt.date(2024, 3, 11)
@@ -31,7 +34,9 @@ FRI, MON = dt.date(2024, 3, 8), dt.date(2024, 3, 11)
 @pytest.fixture(scope="module")
 def cache_dir(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("wide") / "cache"
-    build_market_cache(root, Config.model_validate({"data": {"cache_dir": str(root)}}), contracts=wide_contracts())
+    cache = build_market_cache(root, Config.model_validate({"data": {"cache_dir": str(root)}}), contracts=wide_contracts())
+    # VIX closed at 14 on Thursday and 30 on Friday, so a max_vix of 20 trades Friday and skips Monday.
+    cache.write_index("VIX", parse_cboe_csv(cboe_csv({dt.date(2024, 3, 7): 14.0, FRI: 30.0, MON: 12.0})))
     return root
 
 
@@ -141,6 +146,16 @@ def test_zero_dte_condor_trades_each_day_and_is_flat_by_the_close(cache_dir):
     assert result.portfolio.shares("SPY") == 0
 
 
+def test_zero_dte_condor_skips_days_after_a_high_vix_close(cache_dir, caplog):
+    with caplog.at_level(logging.INFO):
+        result = backtest(cache_dir, "zero_dte_condor.py", max_vix=20.0)
+    opened = [pd.Timestamp(t).tz_convert(NY).date() for t in result.trades["opened_at"]]
+    assert opened == [FRI]
+    assert "2024-03-11: VIX closed at 30.00 the session before, above 20; skipping." in caplog.messages
+    # Monday's own 12.00 (set at 16:15) isn't known on Monday, so it can't let the trade through.
+    assert backtest(cache_dir, "zero_dte_condor.py", max_vix=35.0).trades.shape[0] == 2
+
+
 def test_zero_dte_condor_at_five_minute_steps(tmp_path):
     root = tmp_path / "cache"
     build_market_cache(root, Config.model_validate({"data": {"cache_dir": str(root)}}), contracts=wide_contracts(),
@@ -205,6 +220,8 @@ def test_run_command_prints_a_summary_and_saves_the_run(cache_dir, tmp_path):
                                f"--end 2024-03-11 -p quantity=2 -c {config}")
     assert info["strategy"]["parameters"]["quantity"] == 2 and info["strategy"]["parameters"]["entry_time"] == "10:30"
     assert info["period"]["sessions"] == 2 and list(info["data"]["months"]) == ["2024-03"]
+    assert {k: info["data"]["vix"][k] for k in ("first", "last", "rows")} == {"first": "2024-03-07", "last": "2024-03-11",
+                                                                             "rows": 3}
     assert (folder / "strategy.py").read_text() == (STRATEGIES / "zero_dte_condor.py").read_text()
     metrics = json.loads((folder / "metrics.json").read_text())
     assert metrics["trades"]["count"] == 2 and metrics["trades"]["largest_win"] is None

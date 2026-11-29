@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import yaml
 
@@ -205,6 +206,17 @@ def data_summary(config: Config, underlying: str, first: dt.date, last: dt.date)
         }
     summary["dividends"] = _dividend_summary(config, cache, underlying, first, last)
     summary["splits"] = _split_summary(cache, underlying, first, last)
+    vix = cache.index_file("VIX")
+    if vix.exists():  # recorded whether or not the strategy read it (ctx.vix)
+        modified = dt.datetime.fromtimestamp(vix.stat().st_mtime, dt.timezone.utc)
+        dates = pq.read_table(vix, columns=["date"]).column("date")
+        summary["vix"] = {
+            "file": str(vix.resolve()),
+            "first": str(pc.min(dates).as_py()),
+            "last": str(pc.max(dates).as_py()),
+            "rows": len(dates),
+            "modified": modified.isoformat(timespec="seconds"),
+        }
     return summary
 
 

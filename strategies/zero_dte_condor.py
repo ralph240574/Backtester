@@ -2,7 +2,8 @@
 
 At 10:30 New York time, sell the 10-delta put and the 10-delta call expiring
 today and buy wings $5 further out. Close when the loss reaches twice the
-credit, or at 15:30.
+credit, or at 15:30. With max_vix set, skip days when VIX closed above it the
+session before (needs download-vix).
 
 If a close can't fill (a leg didn't trade) and the condor is assigned at the
 close, the shares are sold at the next step.
@@ -29,11 +30,16 @@ class ZeroDteIronCondor(Strategy):
     stop_loss = 2.0
     close_at = dt.time(15, 30)
     quantity = 1
+    #: Skip the day when VIX closed above this the session before; 0 means no filter.
+    max_vix = 0.0
 
     def on_bar(self, ctx: Context) -> None:
         if ctx.shares and not ctx.pending_orders:
             ctx.trade_stock(-ctx.shares, tag="assigned shares")
         if ctx.clock != self.entry_time or ctx.positions:
+            return
+        if self.max_vix and ctx.vix > self.max_vix:
+            log.info("%s: VIX closed at %.2f the session before, above %g; skipping.", ctx.session, ctx.vix, self.max_vix)
             return
         today = ctx.chain.traded_this_step().nearest_dte(0, within=0)
         short_put = today.puts().nearest_delta(self.short_delta)

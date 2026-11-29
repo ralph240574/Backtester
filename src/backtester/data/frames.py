@@ -72,6 +72,17 @@ SPLIT_SCHEMA = pa.schema(
     ]
 )
 
+#: An index's daily values (VIX from Cboe), one row per date it was published.
+INDEX_SCHEMA = pa.schema(
+    [
+        pa.field("date", pa.date32()),
+        pa.field("open", pa.float64()),
+        pa.field("high", pa.float64()),
+        pa.field("low", pa.float64()),
+        pa.field("close", pa.float64()),
+    ]
+)
+
 _BAR_KEYS = {
     "t": "timestamp",
     "o": "open",

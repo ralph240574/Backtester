@@ -11,6 +11,7 @@ step is only known once it has ended.
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 from dataclasses import dataclass
 from functools import lru_cache
@@ -129,6 +130,15 @@ def _schedule() -> _Schedule:
 
 def is_session(day: dt.date) -> bool:
     return day in _schedule().by_day
+
+
+def previous_session(day: dt.date) -> dt.date:
+    """The last NYSE session before `day` (which needn't be a session itself)."""
+    days = _schedule().days
+    i = bisect.bisect_left(days, day)
+    if i == 0:
+        raise ValueError(f"The NYSE calendar has no session before {day}.")
+    return days[i - 1]
 
 
 def session(day: dt.date) -> Session:
