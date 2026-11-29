@@ -1,11 +1,14 @@
 """Stock splits by ex-date, from the cache (download fetches them with the dividends).
 
-The backtester doesn't adjust anything for a split: prices stay raw, and the
-exchange renames open option contracts (strike / 10 after a 10-for-1), often
-reusing symbols that meant other contracts before. So the engine stops a
-backtest that holds options or shares across a split instead of computing
-nonsense. Like Dividends, Splits knows which ex-dates it's complete for, so a
-backtest can tell "no split" apart from "no data".
+Prices stay raw across a split, as strikes need. After a whole-number forward
+split (2-for-1, 10-for-1) OCC turns each open contract into `ratio` contracts at
+strike / ratio under a renamed symbol (often one that meant another contract
+before the split), and the engine converts held options and shares the same way,
+so P&L carries through. Reverse splits and other ratios (3-for-2) leave adjusted
+contracts with non-100-share deliverables, which the cache leaves out, so the
+engine stops a backtest that holds anything across one. Like Dividends, Splits
+knows which ex-dates it's complete for, so a backtest can tell "no split" apart
+from "no data".
 """
 
 from __future__ import annotations
@@ -28,6 +31,12 @@ class Split:
     def ratio(self) -> float:
         """New shares per old share: 10 for a 10-for-1 split, 0.02 for 1-for-50."""
         return self.new_rate / self.old_rate
+
+    @property
+    def converts(self) -> bool:
+        """Whether held options carry through: only whole-number forward splits
+        keep standard 100-share contracts (each becomes `ratio` of them)."""
+        return self.ratio > 1 and float(self.ratio).is_integer()
 
     def describe(self) -> str:
         return f"{self.new_rate:g}-for-{self.old_rate:g}"

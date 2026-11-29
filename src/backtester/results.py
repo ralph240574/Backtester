@@ -207,8 +207,8 @@ def _split_summary(cache: Cache, underlying: str, first: dt.date, last: dt.date)
         "coverage": coverage,
         "in_backtest": [{"ex_date": s.ex_date.isoformat(), "old_rate": s.old_rate, "new_rate": s.new_rate}
                         for s in inside],
-        "description": (f"{found}, with nothing held across it" if found else "none in the backtest")
-                       + f" (from cache; {coverage})",
+        "description": (f"{found}; anything held across it was converted (see the split events)" if found
+                        else "none in the backtest") + f" (from cache; {coverage})",
     }
 
 

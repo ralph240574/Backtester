@@ -96,6 +96,8 @@ class Position:
     entry_underlying: float = math.nan
     #: The underlying's price when it closed: the step's price, or the official close at settlement.
     exit_underlying: float = math.nan
+    #: Splits the position was converted through, e.g. "10-for-1 on 2024-06-10".
+    splits: list[str] = field(default_factory=list)
 
     @property
     def is_open(self) -> bool:

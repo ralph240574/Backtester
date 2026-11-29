@@ -1,7 +1,8 @@
 """SPY covered call.
 
 Hold 100 shares and keep a 30-delta call sold against them, in the expiration
-nearest 30 days out. At 21 days to expiration an exit rule buys the call back,
+nearest 30 days out. It sells one call per 100 shares held, so after a split
+multiplies the shares (1,000 after NVDA's 10-for-1) the calls multiply too. At 21 days to expiration an exit rule buys the call back,
 and the strategy sells a new one in the same step: that's the roll. If the
 shares are called away, it buys them back and sells a new call.
 
@@ -48,13 +49,15 @@ class CoveredCall(Strategy):
             .nearest_dte(self.dte, within=self.dte_within)
         )
         call = calls.nearest_delta(self.call_delta)
+        # One call per 100 shares: `lots` of them, or more after a split multiplied the shares.
+        contracts = max(ctx.shares, shares) // 100
         if call is None:
             log.info("%s: no %g-delta call near %d DTE traded; trying again next step.",
                      ctx.time_ny, self.call_delta, self.dte)
             return
         ctx.open(
             [sell(call.symbol)],
-            self.lots,
+            contracts,
             exit=ExitRules(close_at_dte=self.close_at_dte),
             tag=f"{call.expiration} {call.strike:g}C",
         )

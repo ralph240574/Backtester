@@ -2,10 +2,11 @@
 
 At the end of each step, in this order:
 
-1. On a session's first step, check for a split since the previous session: if
-   anything is held across it, stop with SplitError (positions aren't adjusted for
-   splits); otherwise reject orders still waiting to fill and put the buy-and-hold
-   shares on the new basis. Then pay dividends on shares held for ex-dates since
+1. On a session's first step, carry the portfolio through any split since the
+   previous session: convert held options and shares after a whole-number forward
+   split, or stop with SplitError if anything is held across another kind; reject
+   orders still waiting to fill; put the buy-and-hold shares on the new basis.
+   Then pay dividends on shares held for ex-dates since
    the previous session (from the cache, or backtest.dividends_csv).
 2. Fill orders waiting for this step (fill_price next_open or next_vwap).
 3. Mark every option leg and share to market.
@@ -49,6 +50,7 @@ from backtester.engine.strategy import Strategy
 from backtester.pricing import SECONDS_PER_YEAR
 from backtester.sessions import NY, Session, Step, session_close, trading_days
 from backtester.splits import Split, Splits
+from backtester.symbols import occ_symbol, parse_occ
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +140,8 @@ class Backtest:
         self._last_spot = math.nan
         self._last_session: dt.date | None = None
         self._warned: set[str] = set()
+        #: Terms of contracts a split renamed positions into (see _contract).
+        self._split_contracts: dict[str, pd.Series] = {}
         # Buy-and-hold benchmark: the initial cash in shares at the first step's
         # price, marked like the strategy's shares, with dividends kept as cash.
         self._benchmark_shares = math.nan
@@ -211,11 +215,17 @@ class Backtest:
             )
 
     def _cross_split(self, split: Split, previous: dt.date, sess: Session) -> None:
-        """Stop if anything is held across `split`. Otherwise reject orders still
-        waiting to fill and put the buy-and-hold shares on the new basis."""
+        """Carry the portfolio through `split` the way OCC adjusts listed options.
+
+        After a whole-number forward split each contract becomes `ratio` contracts
+        at strike / ratio under the renamed symbol, shares multiply by the ratio,
+        and prices divide by it, so P&L carries through. Other splits leave
+        adjusted contracts the cache doesn't have, so holding anything across one
+        raises SplitError. Orders still waiting to fill are rejected either way.
+        """
         positions = [p for p in self.portfolio.positions.values() if p.is_open]
         shares = self.portfolio.shares(self.underlying)
-        if positions or shares:
+        if (positions or shares) and not split.converts:
             held = []
             if positions:
                 tags = ", ".join(p.tag or f"position {p.id}" for p in positions)
@@ -224,23 +234,63 @@ class Backtest:
                 held.append(f"{shares:+,d} shares")
             raise SplitError(
                 f"{self.underlying} split {split.describe()} with ex-date {split.ex_date}, and the backtest held "
-                f"{' and '.join(held)} at the {previous} close. The backtester doesn't adjust positions for "
-                f"splits: prices stay raw and open contracts get renamed (strike / {split.ratio:g}), often to "
-                f"symbols that meant other contracts before. Close everything by the {previous} close, or start "
+                f"{' and '.join(held)} at the {previous} close. Positions only carry through whole-number "
+                f"forward splits (2-for-1, 10-for-1): after this one OCC adjusts open contracts to non-standard "
+                f"deliverables, which the cache leaves out. Close everything by the {previous} close, or start "
                 f"the backtest on or after {sess.day}."
             )
         reason = f"{self.underlying} split {split.describe()} (ex-date {split.ex_date}) before the order could fill"
         for order in self.pending:
             self._reject(order, reason)
         self.pending = []
+        changes = [change for position in positions for change in self._convert_position(position, split)]
+        if shares:
+            holding = self.portfolio.stock[self.underlying]
+            holding.shares = round(holding.shares * split.ratio)
+            holding.average_cost /= split.ratio
+            holding.mark /= split.ratio
+            changes.append(f"{shares:+,d} shares -> {holding.shares:+,d}")
         if math.isfinite(self._benchmark_shares):
             self._benchmark_shares *= split.ratio
         if math.isfinite(self._last_spot):
             self._last_spot /= split.ratio
         when = self.market.steps(sess.day)[0].start
-        detail = f"{split.describe()} split, ex-date {split.ex_date}; nothing was held, buy-and-hold shares adjusted"
+        detail = f"{split.describe()} split, ex-date {split.ex_date}: {'; '.join(changes) or 'nothing was held'}"
         self._event("split", when, detail=detail)
         log.info("%s %s: %s", _ny(when), self.underlying, detail)
+
+    def _convert_position(self, position: Position, split: Split) -> list[str]:
+        """Rename each leg to its post-split contract: quantity x ratio, strike and
+        prices / ratio, same expiration. Dollar values and P&L don't change."""
+        ratio, changes, legs = split.ratio, [], {}
+        for leg in position.legs.values():
+            strike = round(leg.strike / ratio, 3)
+            symbol = occ_symbol(parse_occ(leg.symbol).root, leg.expiration, leg.type, strike)
+            quantity = leg.quantity * round(ratio)
+            if leg.quantity:
+                changes.append(f"{leg.quantity:+d} {leg.symbol} -> {quantity:+d} {symbol}")
+            legs[symbol] = replace(
+                leg, symbol=symbol, strike=strike, quantity=quantity, entry_price=leg.entry_price / ratio,
+                mark=leg.mark / ratio, last_close=leg.last_close / ratio,
+                gamma=leg.gamma * ratio, theta=leg.theta / ratio, vega=leg.vega / ratio, rho=leg.rho / ratio,
+            )
+            # The renamed contract may be outside the cached strike band; orders on it still need its terms.
+            self._split_contracts[symbol] = pd.Series(
+                {"type": leg.type, "strike": strike, "expiration": leg.expiration, "multiplier": leg.multiplier}
+            )
+        position.legs = legs
+        position.splits.append(f"{split.describe()} on {split.ex_date}")
+        return changes
+
+    def _contract(self, symbol: str) -> pd.Series:
+        """A contract's terms from the cache, or from a split conversion when the
+        renamed contract wasn't downloaded. KeyError if neither knows it."""
+        try:
+            return self.market.contract(self.underlying, symbol)
+        except KeyError:
+            if symbol in self._split_contracts:
+                return self._split_contracts[symbol]
+            raise
 
     def _run_step(self, step: Step) -> None:
         data = self._load(step)
@@ -338,7 +388,7 @@ class Backtest:
             if leg.symbol.upper() == self.underlying:
                 continue
             try:
-                info = self.market.contract(self.underlying, leg.symbol)
+                info = self._contract(leg.symbol)
             except KeyError as exc:
                 return str(exc.args[0])
             if info["expiration"] < data.step.day:
@@ -424,7 +474,7 @@ class Backtest:
             slip = self.slippage.stock(base, leg.quantity)
             return _Quote(self.underlying, leg.quantity, 1.0, base, slip, self.field)
 
-        info = self.market.contract(self.underlying, leg.symbol)
+        info = self._contract(leg.symbol)
         if info["expiration"] < step.day:
             return f"{leg.symbol} expired on {info['expiration']}"
         multiplier = float(info["multiplier"])
@@ -920,7 +970,7 @@ class BacktestResult:
 
 TRADE_COLUMNS = [
     "position_id", "tag", "opened_at", "closed_at", "legs", "exit_legs", "entry_value", "exit_value", "pnl",
-    "fees", "slippage", "net_pnl", "exit_reason", "entry_underlying", "exit_underlying",
+    "fees", "slippage", "net_pnl", "exit_reason", "entry_underlying", "exit_underlying", "splits",
     *(f"entry_{g}" for g in GREEKS),
 ]
 
@@ -929,7 +979,8 @@ def trades_frame(positions: list[Position], fills: list[Fill]) -> pd.DataFrame:
     """One row per position.
 
     `legs` are the option fills of its opening order and `exit_legs` every later
-    fill: closes, adjustments, settlement and the shares it delivered. Values are
+    fill: closes, adjustments, settlement and the shares it delivered (after a
+    split, in renamed contracts; `splits` lists the splits it went through). Values are
     net premium, sum of price x quantity x multiplier (negative for a credit);
     `exit_value` counts the later option fills. `slippage` is the dollars paid
     to slippage over all of the position's option fills.
@@ -967,7 +1018,7 @@ def trades_frame(positions: list[Position], fills: list[Fill]) -> pd.DataFrame:
             "entry_value": p.entry_value, "exit_value": exit_value.get(p.id, 0.0), "pnl": p.pnl,
             "fees": p.fees, "slippage": slippage.get(p.id, 0.0), "net_pnl": p.net_pnl,
             "exit_reason": p.exit_reason, "entry_underlying": p.entry_underlying,
-            "exit_underlying": p.exit_underlying,
+            "exit_underlying": p.exit_underlying, "splits": "; ".join(p.splits),
             **{f"entry_{g}": p.entry_greeks.get(g, math.nan) for g in GREEKS},
         })
     return pd.DataFrame(rows, columns=TRADE_COLUMNS)

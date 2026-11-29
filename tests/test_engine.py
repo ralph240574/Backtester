@@ -451,22 +451,80 @@ def test_holding_shares_outside_the_dividend_data_warns(tmp_path, caplog):
 TWO_FOR_ONE_MON = Splits([Split("SPY", MON, 1, 2)], source="test")
 
 
-def test_holding_options_across_a_split_stops_the_backtest(tmp_path):
+def test_holding_options_across_a_reverse_split_stops_the_backtest(tmp_path):
+    reverse = Splits([Split("SPY", MON, 2, 1)], source="test")
     script = Script({at(FRI, "10:30"): lambda ctx: ctx.open([buy(C510_APR)], tag="April call")})
     with pytest.raises(SplitError) as error:
-        run(make_config(tmp_path), script, splits=TWO_FOR_ONE_MON)
+        run(make_config(tmp_path), script, splits=reverse)
     message = str(error.value)
-    assert "SPY split 2-for-1 with ex-date 2024-03-11" in message
+    assert "SPY split 1-for-2 with ex-date 2024-03-11" in message
     assert "held 1 option position (April call) at the 2024-03-08 close" in message
+    assert "Positions only carry through whole-number forward splits" in message
     assert "Close everything by the 2024-03-08 close, or start the backtest on or after 2024-03-11." in message
 
 
-def test_holding_shares_across_a_split_stops_the_backtest(tmp_path):
+def test_holding_shares_across_an_uneven_split_stops_the_backtest(tmp_path):
     # A weekend ex-date counts toward Monday, like a dividend's.
-    saturday = Splits([Split("SPY", dt.date(2024, 3, 9), 1, 3)], source="test")
+    three_for_two = Splits([Split("SPY", dt.date(2024, 3, 9), 2, 3)], source="test")
     script = Script({at(FRI, "10:30"): lambda ctx: ctx.trade_stock(100)})
-    with pytest.raises(SplitError, match=r"split 3-for-1 with ex-date 2024-03-09, and the backtest held \+100 shares"):
-        run(make_config(tmp_path), script, splits=saturday)
+    with pytest.raises(SplitError, match=r"split 3-for-2 with ex-date 2024-03-09, and the backtest held \+100 shares"):
+        run(make_config(tmp_path), script, splits=three_for_two)
+
+
+def carry_through_split(ctx_day_actions=None) -> Script:
+    """A call closed on Monday, an in-the-money put that settles at Monday's close, and shares."""
+    def close_call(ctx):
+        (call,) = [p for p in ctx.positions if p.tag == "call"]
+        return ctx.close(call)
+
+    return Script({
+        at(FRI, "10:30"): lambda ctx: (ctx.open([buy(C510_APR)], tag="call"), ctx.open([buy(P520)], tag="put"),
+                                        ctx.trade_stock(100)),
+        at(MON, "11:30"): close_call,
+    })
+
+
+def test_a_forward_split_carries_options_and_shares_through(tmp_path):
+    free = {"slippage": {"model": "fixed", "fixed": 0, "stock_fixed": 0}, "option_fees": 0}
+    plain_config = make_config(tmp_path / "plain", execution=free)
+    plain = run(plain_config, carry_through_split(), splits=Splits())
+    config = make_config(tmp_path / "split", execution=free)
+    cache = build_market_cache(config.data.cache_dir, config, split=2)
+    two_for_one = Splits([Split("SPY", MON, 1, 2)], source="test")
+    split = Backtest(carry_through_split(), config, FRI, MON, market=MarketData(cache, config), splits=two_for_one).run()
+
+    # Every Monday price is half and every Monday holding twice as big, so nothing in dollars changes.
+    assert split.equity["equity"].tolist() == pytest.approx(plain.equity["equity"].tolist())
+    assert split.equity["benchmark"].tolist() == pytest.approx(plain.equity["benchmark"].tolist())
+    assert split.equity["underlying"].iloc[-1] == pytest.approx(plain.equity["underlying"].iloc[-1] / 2)
+    assert split.trades["net_pnl"].tolist() == pytest.approx(plain.trades["net_pnl"].tolist())
+
+    (event,) = split.events.loc[split.events["kind"] == "split", "detail"]
+    assert event == ("2-for-1 split, ex-date 2024-03-11: +1 SPY240419C00510000 -> +2 SPY240419C00255000; "
+                     "+1 SPY240311P00520000 -> +2 SPY240311P00260000; +100 shares -> +200")
+    trades = split.trades.set_index("tag")
+    assert trades.loc["call", "legs"].startswith("+1 SPY240419C00510000 @ ")
+    assert trades.loc["call", "exit_legs"].startswith("-2 SPY240419C00255000 @ ")
+    assert trades.loc["call", "splits"] == "2-for-1 on 2024-03-11" and plain.trades["splits"].eq("").all()
+    # The put settled in the money: two contracts at strike 260 against the halved official close.
+    official = official_close(MON) / 2
+    assert trades.loc["put", "exit_legs"].startswith(f"-2 SPY240311P00260000 @ {260 - official:.2f} (settlement)")
+    assert split.portfolio.shares("SPY") == 0 and split.portfolio.positions == {}
+
+
+def test_a_renamed_contract_missing_from_the_cache_still_marks_and_settles(tmp_path):
+    # The unsplit fixture has no SPY240311P00260000, as when a renamed strike is outside the downloaded band.
+    two_for_one = Splits([Split("SPY", MON, 1, 2)], source="test")
+    def close_put(ctx):
+        return ctx.close(ctx.positions[0])
+    script = Script({at(FRI, "10:30"): lambda ctx: ctx.open([buy(P520)]), at(MON, "10:30"): close_put})
+    result = run(make_config(tmp_path), script, splits=two_for_one)
+    order = script.results[at(MON, "10:30")]
+    assert order.rejected and order.message == "SPY240311P00260000 has no bar in the fill step 2024-03-11 09:30-10:30 ET"
+    marks = result.marks[result.marks["symbol"] == "SPY240311P00260000"]
+    assert set(marks["source"]) <= {"model", "intrinsic"} and len(marks) > 0
+    (trade,) = result.trades.itertuples()
+    assert trade.exit_reason == "expiration" and trade.exit_legs.startswith("-2 SPY240311P00260000 @ 0.00")
 
 
 def test_a_split_with_nothing_held_rejects_overnight_orders_and_adjusts_buy_and_hold(tmp_path):

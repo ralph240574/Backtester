@@ -154,7 +154,7 @@ In [strategies/](strategies/):
 | File | What it does |
 |---|---|
 | `put_spread.py` | At 10:30, sell the 30-delta put and buy the 20-delta put nearest 45 days out. Close at half the credit or at 21 days to expiration. |
-| `covered_call.py` | Hold 100 shares and sell the 30-delta call nearest 30 days out. At 21 days an exit rule buys it back and a new one is sold (the roll); after assignment, buy the shares back. |
+| `covered_call.py` | Hold 100 shares and sell the 30-delta call nearest 30 days out, one per 100 shares held. At 21 days an exit rule buys it back and a new one is sold (the roll); after assignment, buy the shares back. |
 | `straddle.py` | At 10:30, buy the at-the-money call and put nearest 30 days out, and sell them at 7 days. |
 | `zero_dte_condor.py` | At 10:30, sell the 10-delta put and call expiring today with $5 wings. Close at a loss of twice the credit, or at 15:30. |
 
@@ -223,9 +223,9 @@ Pickers return one contract as a row (`.symbol`, `.strike`, `.delta`, ...) or `N
 
 At the end of every step the engine:
 
-1. at a session's first step, stops the backtest if anything is held across a
-   split (see [Splits](#splits)), then pays dividends on shares held overnight
-   into an ex-date;
+1. at a session's first step, carries held options and shares through a split
+   (see [Splits](#splits)), then pays dividends on shares held overnight into an
+   ex-date;
 2. fills orders waiting from the previous step (`next_open` / `next_vwap`);
 3. marks every leg to market;
 4. checks each position's exit rules;
@@ -286,18 +286,40 @@ doesn't cover, it logs a warning and pays nothing there.
 
 ### Splits
 
-The backtester doesn't adjust positions for stock splits. Prices stay raw, as
-strikes need, so NVDA falls from $1,208.88 to $121.79 across its 10-for-1 split
-on 2024-06-10, and the exchange renames open contracts with the strike divided
-by the ratio, often reusing symbols that meant other contracts before the split.
+Prices stay raw across a split, as strikes need: NVDA's stock goes from
+$1,208.88 to $121.79 across its 10-for-1 split on 2024-06-10. The engine carries
+the portfolio through it the way OCC adjusts listed options. At the first step of
+the ex-date's session:
 
-So a backtest that still holds options or shares at the close before a split's
-ex-date stops with an error that names what it held, and says to close
-everything by that close or start on or after the ex-date. Orders still waiting
-to fill across the split are rejected, and buy-and-hold's shares are multiplied
-by the ratio. A backtest that holds nothing across the split runs normally. The
-splits are the ones `download` cached; if they don't cover the backtest's dates,
-it logs a warning, since a split there would go unnoticed.
+- each option leg becomes ratio x as many contracts at the strike divided by the
+  ratio, under the renamed symbol (`-1 NVDA240719P01130000` becomes
+  `-10 NVDA240719P00113000`), with its entry price, mark and last close divided by
+  the ratio;
+- shares multiply by the ratio and their cost divides by it;
+- buy-and-hold's shares multiply by the ratio;
+- orders still waiting to fill (with `overnight_fills`) are rejected, since they
+  name pre-split contracts.
+
+Dollar values and P&L don't change, so equity carries straight through. Delta and
+gamma are in shares, so they jump by the ratio. The trade log keeps the opening
+fills under the old symbols and lists the splits a position went through.
+Renamed symbols often meant another contract before the split
+(`NVDA240621C00120000` was the deep in-the-money pre-split 120 call), but bars are
+read one session at a time, so a converted leg never sees them. A renamed contract
+outside the downloaded strike band has no bars: it's marked with the model and
+settles at expiry like any leg that doesn't trade.
+
+This works for whole-number forward splits (2-for-1, 10-for-1). After a reverse
+split or a ratio like 3-for-2, OCC adjusts open contracts to non-standard
+deliverables, which the cache leaves out, so a backtest that holds options or
+shares across one stops with an error that names what it held and says to close
+everything by the close before the ex-date or start on or after it. The splits
+are the ones `download` cached; if they don't cover the backtest's dates, it
+logs a warning, since a split there would go unnoticed.
+
+A strategy that sizes by a fixed number of shares or contracts sees the
+multiplied holdings after a split: the covered call example sells one call per
+100 shares held, so it sells 10 after NVDA's split.
 
 ### Buying power
 
@@ -342,10 +364,12 @@ rejected order. It follows the browser's light or dark setting.
 
 The trade log's columns: `opened_at`, `closed_at` and `holding_days`; `legs`
 (the opening fills, `-1 SPY240419P00485000 @ 2.31`) and `exit_legs` (every later
-fill: closes, adjustments, settlement and the shares it delivered);
+fill: closes, adjustments, settlement and the shares it delivered, in renamed
+contracts after a split);
 `entry_value` and `exit_value` (net premium, negative for a credit); `pnl`,
 `fees`, `slippage` (dollars lost to slippage) and `net_pnl`; `exit_reason`; the
-underlying's price at entry and exit; and the position's delta, gamma, theta,
+underlying's price at entry and exit (raw, so on either side of a split); `splits`
+(the splits it was converted through); and the position's delta, gamma, theta,
 vega and rho at entry (delta and gamma in shares, theta in dollars a day, vega
 and rho in dollars a point).
 
@@ -416,9 +440,9 @@ The tests run against an in-memory fake of the Alpaca endpoints and never touch 
   them again.
 - IV and greeks use a flat dividend yield (`pricing.dividend_yields`, 1.2% for
   SPY), not the actual dividends.
-- Positions aren't adjusted for stock splits: a backtest that holds anything
-  across one stops with an error (see [Splits](#splits)). For NVDA, start on or
-  after 2024-06-10, or hold nothing past the 2024-06-07 close.
+- Positions carry through whole-number forward splits only. A backtest that
+  holds anything across a reverse split or a 3-for-2 stops with an error (see
+  [Splits](#splits)).
 - SPX-style AM-settled options (settled on the opening price) aren't supported.
 - A few contract-days (about 40 of 1.9 million for SPY) have a daily bar at Alpaca
   but no intraday bars, so they never appear in a chain.

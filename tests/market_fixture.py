@@ -8,6 +8,13 @@ underlying's close in the same bar, so the chain should recover VOL exactly.
 Option bars outside regular hours close at 99. The daily bar's close (the
 official close, with the closing auction) is OFFICIAL_CLOSE_OFFSET above the
 last regular-hours 30-minute close, so settlement tests can tell them apart.
+
+build_market_cache(..., split=2) makes Monday the ex-date of a 2-for-1 split:
+Monday's regular-hours stock bars and official close are halved, and every
+contract trading on Monday does so under its renamed symbol (strike / 2) at half
+the price, as OCC adjusts them. BSM scales with spot and strike, so those prices
+are exactly the unsplit ones halved, and a backtest across the split should end
+with the same equity as one without it (with no fees or slippage).
 """
 
 from __future__ import annotations
@@ -155,12 +162,17 @@ def build_market_cache(
     mutate: Callable[[pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]] | None = None,
     mutate_daily: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     contracts: dict | None = None,
+    split: int | None = None,
 ) -> Cache:
     """Write the synthetic month into a cache at `root`. `mutate(options, stock)` can
     edit the 30-minute bars first, and `mutate_daily(daily)` the daily stock bars.
-    `contracts` replaces CONTRACTS, e.g. with wide_contracts()."""
+    `contracts` replaces CONTRACTS, e.g. with wide_contracts(). `split` makes Monday
+    the ex-date of a `split`-for-1 split (see the module docstring)."""
     cache = Cache(root)
     options, stock, daily = option_bars(config, contracts), stock_bars(), daily_bars()
+    records = contract_records(contracts)
+    if split:
+        options, stock, daily, records = _split_monday(options, stock, daily, records, split)
     if mutate is not None:
         options, stock = mutate(options, stock)
     if mutate_daily is not None:
@@ -170,7 +182,31 @@ def build_market_cache(
     cache.write_month("SPY", "option_bars_30Min", "2024-03", options[BAR_SCHEMA.names])
     cache.write_month("SPY", "stock_bars_30Min", "2024-03", stock[BAR_SCHEMA.names])
     cache.write_month("SPY", "stock_bars_1Day", "2024-03", daily[BAR_SCHEMA.names])
-    cache.upsert_contracts("SPY", contracts_to_frame(contract_records(contracts)))
+    cache.upsert_contracts("SPY", contracts_to_frame(records))
     entry = MonthEntry(fingerprint(config), dt.date(2024, 3, 1), dt.date(2024, 3, 15), "2024-03-16T00:00:00+00:00")
     cache.save_manifest("SPY", {"2024-03": entry})
     return cache
+
+
+def split_symbol(symbol: str, ratio: int) -> str:
+    """The contract `symbol` becomes after a `ratio`-for-1 split."""
+    occ = parse_occ(symbol)
+    return occ_symbol(occ.root, occ.expiration, occ.type, round(occ.strike / ratio, 3))
+
+
+def _split_monday(options, stock, daily, records, ratio):
+    monday = DAYS[1]
+    prices = ["open", "high", "low", "close", "vwap"]
+    regular = (stock["date"] == monday) & (stock["close"] != EXTENDED_STOCK)
+    stock.loc[regular, prices] /= ratio
+    daily.loc[daily["date"] == monday, prices] /= ratio
+    renamed = (options["date"] == monday) & (options["close"] != EXTENDED_OPTION)
+    options.loc[renamed, prices] /= ratio
+    new_symbols = options.loc[renamed, "symbol"].map(lambda s: split_symbol(s, ratio))
+    options.loc[renamed, "symbol"] = new_symbols
+    by_symbol = {r["symbol"]: r for r in records}
+    for symbol in sorted(set(new_symbols)):
+        occ = parse_occ(symbol)
+        records.append({**next(iter(by_symbol.values())), "symbol": symbol, "type": occ.type,
+                        "strike_price": str(occ.strike), "expiration_date": occ.expiration.isoformat()})
+    return options, stock, daily, records
